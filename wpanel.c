@@ -48,6 +48,7 @@
  * v 0.1.3: Parameters tweaking
  *          DCA button/panel added
  * v 0.1.4: Code cleanup
+ * v 0.1.5: Removed unneeded elements
  */
 #include <math.h>
 #include <windows.h>
@@ -61,19 +62,18 @@
 
 /* ---- configuration ------------------------------------------------------ */
 #define EPSIL          0.001     /* epsilon value for float comparisons      */
-#define TICK_MS        25        /* event loop period                        */
+#define TICK_MS        20        /* event loop period (ms)                   */
 #define EVENT_WAIT_US  500       /* max time one tick waits for events (µs)  */
 #define MAX_EVENTS     1024      /* events buffer (to support scene loading) */
-#define RESYNC_MS      5000      /* full re-read of every visible value      */
+#define RESYNC_MS      5000      /* full re-read of every visible value (ms) */
 #define RESYNC_WAIT_US 25000     /* per-token wait during a resync (µs)      */
 #define S_STRINGS      24        /* size of strings arrays                   */
 
 /* meters (wapi metering API) */
-#define METER_RENEW_MS 4000      /* the WING stops sending after 5 s          */
-#define METER_REPAINT_MS 40      /* at most one meter repaint per this many ms */
-#define METER_WAIT_US  100       /* wait per read when polling for meter data */
-#define METER_FALL_DB  3.0f      /* how far a level falls per frame (~50 ms)  */
-#define CLIP_HOLD_MS  500        /* the CLIP LED stays lit this long after a peak */
+#define METER_RENEW_MS 4000      /* WING meters stop after 5 s  (ms)           */
+#define METER_PAINT_MS 50        /* max one meter repaint per this many (ms)   */
+#define METER_WAIT_US  100       /* polling for meter data timeout (ms)        */
+#define CLIP_HOLD_MS   750       /* CLIP LED stays lit this long after a peak  */
 #define CLIP_DB       (-1.0f)    /* level that counts as clipping              */
 
 /* ---- The panel can show: CH 1..40, AUX 1..8, BUS 1..16, MAIN 1..4, MTX 1..8 -------- */
@@ -145,7 +145,7 @@ static void init_sources(void) {
 #undef FAMILY
 }
 
-/* The wapi tokens of strip i in the current bank. */
+/* wapi tokens base for strip i in the current bank. */
 #define TOK(i) SRC[g_base + (i)]
 
 /* ---- banks: which sources the strips are showing ---------------------- */
@@ -166,7 +166,7 @@ static const Bank BANKS[] = {
 #define NSTRIP 4 * GROUP /* max number of strips shown at once (4 groups of 4) */
 
 /* ---- layout (pixels) ----------------------------------------------------- */
-#define WPANEL_VERSION "0.1.4"
+#define WPANEL_VERSION "0.1.5"
 #define WPANEL_TITLE   "wpanel - (c) 2026 - Patrick-Gilles Maillot - v " WPANEL_VERSION
 
 #define STRIP_W      90
@@ -301,7 +301,7 @@ static DWORD g_meter_renew;
 
 static int g_sel = -1;     /* selected source, 0..75 (0 = CH 1) */
 static char g_selname[S_STRINGS]; /* its name, when it is not on screen */
-static DWORD g_last_sync, g_keepalive;
+//static DWORD g_last_sync; /* optional redraw-all */
 
 /* mouse interaction state */
 static int g_drag = -1; /* strip whose fader is being dragged */
@@ -619,7 +619,7 @@ static void do_connect(void) {
 	set_status("Connected.");
 
 	start_meters(); /* may replace the status if meters fail */
-	g_last_sync = GetTickCount();
+//	g_last_sync = GetTickCount(); /* optional redraw-all */
 	SetTimer(g_wnd, ID_TIMER, TICK_MS, NULL);
 }
 
@@ -707,15 +707,17 @@ static void parse_meters(const unsigned char *buf, int len) {
 		float gg = dyn ? fabsf((float) be16(d + 10)) / 256.0f * 20.0f : 0.0f;
 		float dg = dyn ? fabsf((float) be16(d + 16)) / 256.0f * 20.0f : 0.0f;
 
-		old[0] = g_lvl[i][0];
-		old[1] = g_lvl[i][1];
-		v[0] = (float) be16(d + (g_meter_post ? 4 : 0)) / 256.0f;
-		v[1] = (float) be16(d + (g_meter_post ? 6 : 2)) / 256.0f;
+		if (g_meter_post) {
+			v[0] = (float) be16(d + 4) / 256.0f;
+			v[1] = (float) be16(d + 6) / 256.0f;
+		} else {
+			v[0] = (float) be16(d + 0) / 256.0f;
+			v[1] = (float) be16(d + 2) / 256.0f;
+		}
 		for (k = 0; k < 2; k++) {/* instant rise, steady fall */
+			old[k] = g_lvl[i][k];
 			if (v[k] >= CLIP_DB) g_clip_until[i][k] = GetTickCount() + CLIP_HOLD_MS;
-			if (v[k] >= g_lvl[i][k]) g_lvl[i][k] = v[k];
-			else if ((g_lvl[i][k] -= METER_FALL_DB) < v[k]) g_lvl[i][k] = v[k];
-			if ((g_lvl[i][k] < old[k] - EPSIL) || (g_lvl[i][k] > old[k] + EPSIL)) g_meter_dirty = 1;
+			if ((v[k] < old[k] - EPSIL) || (v[k] > old[k] + EPSIL)) g_meter_dirty = 1;
 			{/* did the held CLIP LED change state? */
 				int cl = (int) (g_clip_until[i][k] - now) > 0;
 				if (cl != g_clip_shown[i][k]) {
@@ -723,6 +725,7 @@ static void parse_meters(const unsigned char *buf, int len) {
 					g_meter_dirty = 1;
 				}
 			}
+			g_lvl[i][k] = v[k];
 		}
 		g_gate_gr[i] = (HAS_GATE(g_base + i) && gg < 100.0f) ? gg : 0.0f;
 		g_dyn_gr[i] = dg < 100.0f ? dg : 0.0f;
@@ -735,7 +738,7 @@ static void parse_meters(const unsigned char *buf, int len) {
 
 static void pump_meters(void) {
 	unsigned char buf[1024];
-	int len, n = 0;
+	int len;
 	unsigned int ticknow = GetTickCount();
 
 	if (!g_meter_ok) return;
@@ -743,10 +746,9 @@ static void pump_meters(void) {
 		wRenewMeters(g_meter_id); /* the console stops after 5 s otherwise */
 		g_meter_renew = ticknow;
 	}
-	while (n++ < 8 && (len = wGetMeters(buf, sizeof buf, METER_WAIT_US)) > 0)
-		parse_meters(buf, len);
+	if ((len = wGetMeters(buf, sizeof buf, METER_WAIT_US)) > 0) parse_meters(buf, len);
 
-	if (g_meter_dirty && ticknow - g_meter_drawn >= METER_REPAINT_MS) {
+	if (g_meter_dirty && ticknow - g_meter_drawn >= METER_PAINT_MS) {
 		g_meter_dirty = 0;        /* repaint only when something changed,   */
 		g_meter_drawn = ticknow;  /* and at most ~25 times per second       */
 		invalidate_meters();
@@ -811,19 +813,10 @@ static void pump_events(void) {
 	wTV tv[MAX_EVENTS];
 	int n, k;
 
-	if (GetTickCount() - g_keepalive >= 1000) {
-		g_keepalive = GetTickCount();
-		if (wKeepAlive() < 0) {
-			disconnect("Connection lost.");
-			return;
-		}
-	}
-
-	do {
-		if ((n = wGetParsedEventsTimed(tv, MAX_EVENTS, EVENT_WAIT_US)) < 0) {
-			disconnect("Connection lost.");
-			return;
-		}
+	/* keep appclication subscribing to WING */
+	if (wKeepAlive() < 0)disconnect("Connection lost.");
+	/* read events (if any) */
+	if ((n = wGetParsedEventsTimed(tv, MAX_EVENTS, EVENT_WAIT_US)) > 0) {
 		if (n > MAX_EVENTS - 20) {
 			for (k = 0; k < 10; k++) {
 				set_status("!!! Events OVERFLOW !!!");
@@ -832,27 +825,29 @@ static void pump_events(void) {
 				Sleep(100);
 			}
 		}
+		/* parse events and update state accordingly */
 		for (k = 0; k < n; k++) {
 			handle_event(&tv[k]);
 			/* free wapi storage if needed */
 			if (tv[k].type == S32 && tv[k].d.sdata) free(tv[k].d.sdata);
 		}
-	} while (n == MAX_EVENTS);
 
-	for (k = 0; k < g_nvis; k++) /* names flagged by events above */
-		if (g_name_dirty[k]) {
-			g_name_dirty[k] = 0;
-			refresh_name(k);
-			refresh_col(k); /* name and colour both follow the link to the source */
-		}
-
-	pump_meters();
-	update_clrsolo();
-
-	if (GetTickCount() - g_last_sync >= RESYNC_MS) {
-		read_all();
-		g_last_sync = GetTickCount();
+		for (k = 0; k < g_nvis; k++) /* names flagged by events above */
+			if (g_name_dirty[k]) {
+				g_name_dirty[k] = 0;
+				refresh_name(k);
+				refresh_col(k); /* name and colour both follow the link to the source */
+			}
+		update_clrsolo();
 	}
+
+	/* read & update meters */
+	pump_meters();
+
+//	if (GetTickCount() - g_last_sync >= RESYNC_MS) {
+//		read_all();
+//		g_last_sync = GetTickCount();
+//	}
 }
 
 /* ---- actions ------------------------------------------------------------ */
@@ -1108,7 +1103,7 @@ static void set_bank(int b) {
 	if (g_connected) {
 		read_all(); /* also refreshes the selection */
 		start_meters(); /* meters of the new bank */
-		g_last_sync = GetTickCount();
+//		g_last_sync = GetTickCount(); /* optional redraw-all */
 	}
 	refresh_selname();
 	update_sel_label();
@@ -1370,8 +1365,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		X_MARGIN + 344, 12, 64, 28, hwnd, ID_CLEARSOLO);
 
 		for (k = 0; k < NBANK; k++)
-			g_bankbtn[k] = make("BUTTON", BANKS[k].label,
-			BS_OWNERDRAW,
+			g_bankbtn[k] = make("BUTTON", BANKS[k].label, BS_OWNERDRAW,
 			X_MARGIN, bank_y(k), BANK_W, 28, hwnd, ID_BANK0 + k);
 
 		g_sellbl = make("STATIC", "Selected:\r\n--", 0, X_MARGIN, bank_y(NBANK - 1) + 36,
