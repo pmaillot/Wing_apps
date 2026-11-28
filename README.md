@@ -12,7 +12,7 @@ gcc -O3 -Wall -I<wapi include dir> -o <file>.exe <file>.c -L<wapi lib dir> -lwap
  --------------------------------------------------------------------------------------
 # Applications:
 
-## wpanel v 0.1.0 - (c) 2026 - Patrick-Gilles Maillot
+## wpanel v 0.1.5 - (c) 2026 - Patrick-Gilles Maillot
 
 A WING panel interface you can use as a remote surface or control tool for your mixing needs; It provides the standard WING strips in a computer window,  interfacing with a real console over the network (automatically finding the console), and providing pre/post fader meter/dyn/gate feedback as well as Select/Solo/Mute/Fader controls in both directions.
 WING banks can be selected, adjusting the application window size to minimize screen space use. DCA and FX controls are not part of the app at this time.
@@ -49,11 +49,11 @@ Each strip shows input L/R level LEDs (CLIP, -6, -12, -18, -30, -60 dB) plus DYN
 
 A button that can be used to clear all currently enabled SOLO states
 
-### Colours
+### Colors
 
-The scribble-strip colours use the console' scribble LED state and 18 colour indices (RGB values sampled from the colour table in the WING Remote Protocols document, p. 249), in the `WCOL` table near the top of `wpanel.c`.
+The scribble-strip colors use the console' scribble LED state and 18 color indices (RGB values sampled from the color table in the WING Remote Protocols document, p. 249).
 
-This app has been co-written with the help of ClaudeAI, as an exercise to show AI is fully capable of grasping the Wing Remote Protocols document, and effectively extract methods and API protocol for using wapi, creating a working application without having to own/use a compiler on your PC. The app development spreaded over several days of adjusting and tweaking, ensuring Claude had a correct understanding of what I wanted to achieve. Claude's approach to WIN32 (GUI portions of the application) is different from what I would have coded, but is quite effective and so much faster than me doing it!
+This app has been co-written with the help of ClaudeAI, as an exercise to show AI is fully capable of grasping the Wing Remote Protocols document, and effectively extract methods and API protocol for using wapi, creating a working application without having to own/use a compiler on your PC. The app development took several days of adjusting and tweaking, ensuring Claude had a correct understanding of what I wanted to achieve. Claude's approach to WIN32 (GUI portions of the application, time/event loop management) is different from what I would have coded, but is quite effective and so much faster than me coding it! I nevertheless spent some time optimizing the whole thing :-)
 I had to help Claude with fully understanding how to address metering, especially as it was originally using an older (and no longer accurate) version of the Wing Remote Protocols document.
 
 --------------------------------------------------------------------------------------
