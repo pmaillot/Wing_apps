@@ -29,8 +29,7 @@
  * returns its IP address (shown in the box).
  *
  * Changes made on the WING are pushed to the app by the console and picked up
- * by the wapi event loop (wGetParsedEventsTimed). A full resync of the visible
- * strips runs every few seconds as a safety net.
+ * by the wapi event loop (wGetParsedEventsTimed).
  *
  * History:
  * v 0.1.0: Initial commit
@@ -41,7 +40,6 @@
  *          Better definitions of size & position of buttons and GUI elements
  * v 0.1.2: Increased max number of events (avoid crash if too many of them wer incoming after scene load)
  *          Better management of name changing when link/no-link
- *          Better management of name changing when link/no-link
  *          Added a Clear Solo button
  *          Added coloring scheme to buttons
  *          Added scribble lighting OFF state (LED = 0) and adapted the color based on the C-LINK state
@@ -49,41 +47,56 @@
  *          DCA button/panel added
  * v 0.1.4: Code cleanup
  * v 0.1.5: Removed unneeded elements
+ * v 0.1.6: CPU efficiency work:
+ *          - main loop sleeps in MsgWaitForMultipleObjectsEx (no busy polling, ~0% when disconnected)
+ *          - meter thread: Win32 thread with a run flag, joined on disconnect / exit; never spins on
+ *            errors; hands frames to the GUI thread with PostMessage (WM_METERS)
+ *          - meters repaint only when what is drawn changes (LED count, bar width, CLIP state),
+ *            per strip, and at most every METER_PAINT_MS
+ *          - persistent back buffer; static meter and fader-scale artwork cached in sprites
+ *          - repaints limited to the zone that changed (mute, solo, fader, scribble, meter)
+ *          - fader drag: local feedback immediately, network writes coalesced to one per tick
+ *          - O(log n) event dispatch through a sorted token table
+ *          - state kept for all 92 sources, so changing bank needs (almost) no network reads
+ *          - overflow handling no longer blocks the GUI; it triggers a resync instead
+ *          - fixes: stale CLIP LED state after bank change, tick count wrap in CLIP hold
  */
-#include <math.h>
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/time.h>
+#include <unistd.h>
+#include <math.h>
 
 #include "../wapi/wapi.h"
 #include "../wapi/wext.h"
 
 /* ---- configuration ------------------------------------------------------ */
 #define EPSIL          0.001     /* epsilon value for float comparisons      */
-#define TICK_MS        20        /* event loop period (ms)                   */
-#define EVENT_WAIT_US  500       /* max time one tick waits for events (µs)  */
+#define TICK_MS        20        /* event loop period (ms) while connected   */
+#define EVENT_WAIT_US  500       /* max time one tick waits for events (us)  */
 #define MAX_EVENTS     1024      /* events buffer (to support scene loading) */
-#define RESYNC_MS      5000      /* full re-read of every visible value (ms) */
-#define RESYNC_WAIT_US 25000     /* per-token wait during a resync (µs)      */
+#define RESYNC_WAIT_US 25000     /* per-token wait during a read (us)        */
+#define STALE_MS       60000     /* cached source older than this is re-read when its bank is shown */
 #define S_STRINGS      24        /* size of strings arrays                   */
 
 /* meters (wapi metering API) */
 #define METER_RENEW_MS 4000      /* WING meters stop after 5 s  (ms)           */
 #define METER_PAINT_MS 50        /* max one meter repaint per this many (ms)   */
-#define METER_WAIT_US  100       /* polling for meter data timeout (ms)        */
+#define METER_WAIT_US  50000     /* blocking wait for meter data (us)          */
 #define CLIP_HOLD_MS   750       /* CLIP LED stays lit this long after a peak  */
 #define CLIP_DB       (-1.0f)    /* level that counts as clipping              */
 
-/* ---- The panel can show: CH 1..40, AUX 1..8, BUS 1..16, MAIN 1..4, MTX 1..8 -------- */
+/* ---- The panel can show: CH 1..40, AUX 1..8, BUS 1..16, MAIN 1..4, MTX 1..8, DCA 1..16 ---- */
 /* Source number s equals the console's own strip index (0 = CH 1 ... 39 = CH 40,
  * 40 = AUX 1 ... 47 = AUX 8, 48..63 = BUS 1..16, 64..67 = MAIN 1..4, 68..75 = MTX 1..8),
  * which is also what the selected-strip token uses. */
 
 /* In Source below, 'name' is used to set name for un-linked channels, while 'dname'
  * is used to get $name, which truly represents what's displayed on the scribble (linked
- * or unlinked channel. The color follows the same logic: 'dcol' ($col) is what is displayed,
+ * or unlinked channel.Color follows the same logic: 'dcol' ($col) is what is displayed,
  * 'col' the strip's own setting. */
 typedef struct {
 	wtoken mute, solo, name, col, fdr, dname, dyn_on, gate_on, clink, led, dcol;
@@ -99,9 +112,7 @@ static Source SRC[NSRC];
  * The tokens of each source family (CH, AUX, BUS, MAIN, MTX) are laid out at a
  * constant distance in wapi.h's enum: CH_2_MUTE - CH_1_MUTE is the same for every
  * channel and for every field. So each family is described by its first two
- * strips, and the table is filled in with a loop at start-up. The static asserts
- * check the last strip of each family, so a different wapi.h cannot silently
- * produce wrong tokens (the build would stop instead). */
+ * strips, and the table is filled in with a loop at start-up. */
 
 #define FIELDS(P, N) {P##_##N##_MUTE, P##_##N##_$SOLO, P##_##N##_NAME, P##_##N##_COL, \
                       P##_##N##_FDR,  P##_##N##_$NAME, P##_##N##_DYN_ON, GATE_##P(N), LINK_##P(N), P##_##N##_LED, P##_##N##_$COL}
@@ -133,6 +144,62 @@ static void add_family(int first, int count, Source a, Source b) {
 	}
 }
 
+/* ---- token -> (source, field) table, for event dispatch ------------------ */
+enum {F_MUTE, F_SOLO, F_DCOL, F_COL, F_LED, F_DYN, F_GATE, F_LINK, F_FDR, F_DNAME, NFIELDS};
+typedef struct {
+	int tok;
+	int prio;           /* insertion order: first one wins when a token is shared */
+	short src;
+	short fld;
+} TokEnt;
+static TokEnt g_tt[NSRC * NFIELDS];
+static int g_ntt;
+
+static int tt_sort_cmp(const void *a, const void *b) {
+	const TokEnt *x = (const TokEnt*) a, *y = (const TokEnt*) b;
+	if (x->tok != y->tok) return x->tok < y->tok ? -1 : 1;
+	return x->prio - y->prio;
+}
+
+static int tt_find_cmp(const void *a, const void *b) {
+	int x = ((const TokEnt*) a)->tok, y = ((const TokEnt*) b)->tok;
+	return x < y ? -1 : x > y ? 1 : 0;
+}
+
+static void tt_add(int *n, int tok, int s, int f) {
+	if (tok == 0) return;
+	g_tt[*n].tok = tok;
+	g_tt[*n].prio = *n;
+	g_tt[*n].src = (short) s;
+	g_tt[*n].fld = (short) f;
+	(*n)++;
+}
+
+/* Fields that do not exist on a source (HAS_xxx false) are left out: their slot
+ * aliases another token (e.g. BUS gate/link reuse dyn_on).
+ * For a DCA, col == dcol and name == dname, so the duplicate is dropped (first entry wins).
+ */
+static void build_token_table(void) {
+	int s, n = 0, i, j;
+
+	for (s = 0; s < NSRC; s++) {
+		tt_add(&n, (int) SRC[s].mute, s, F_MUTE);
+		tt_add(&n, (int) SRC[s].solo, s, F_SOLO);
+		tt_add(&n, (int) SRC[s].dcol, s, F_DCOL);
+		tt_add(&n, (int) SRC[s].col, s, F_COL);
+		tt_add(&n, (int) SRC[s].led, s, F_LED);
+		if (HAS_DYN(s))  tt_add(&n, (int) SRC[s].dyn_on, s, F_DYN);
+		if (HAS_GATE(s)) tt_add(&n, (int) SRC[s].gate_on, s, F_GATE);
+		if (HAS_LINK(s)) tt_add(&n, (int) SRC[s].clink, s, F_LINK);
+		tt_add(&n, (int) SRC[s].fdr, s, F_FDR);
+		tt_add(&n, (int) SRC[s].dname, s, F_DNAME);
+	}
+	qsort(g_tt, (size_t) n, sizeof(TokEnt), tt_sort_cmp);
+	for (i = 0, j = 0; i < n; i++)          /* drop duplicate tokens, keep the first */
+		if (j == 0 || g_tt[i].tok != g_tt[j - 1].tok) g_tt[j++] = g_tt[i];
+	g_ntt = j;
+}
+
 static void init_sources(void) {
 #define FAMILY(F, P, FIRST, COUNT) /* F = fields macro of the family, P = its prefix */ \
     add_family(FIRST, COUNT, (Source)F(P, 1), (Source)F(P, 2))
@@ -143,6 +210,7 @@ static void init_sources(void) {
 	FAMILY(FIELDS, MTX, 68, 8);    /*        68..75 = MTX 1..8  */
 	FAMILY(FIELDS_DCA, DCA, 76, 16); /*      76..91 = DCA 1..16 */
 #undef FAMILY
+	build_token_table();
 }
 
 /* wapi tokens base for strip i in the current bank. */
@@ -151,22 +219,22 @@ static void init_sources(void) {
 /* ---- banks: which sources the strips are showing ---------------------- */
 typedef struct {
 	const char *label;
-	int base, count;
+	int base, count, mRef;
 } Bank;
 static const Bank BANKS[] = {
-		{"CH 1-12", 0, 12}, {"CH 13-24", 12, 12}, {"CH 25-36", 24, 12},
-		{"CH 37-40", 36, 4},
-		{"CH 1-16", 0, 16}, {"CH 17-32", 16, 16}, {"CH 33-40", 32, 8},
-		{"AUX 1-8", 40, 8},
-		{"BUS 1-8", 48, 8}, {"BUS 9-16", 56, 8}, {"BUS 1-16", 48, 16},
-		{"MAIN 1-4", 64, 4}, {"MTX 1-8", 68, 8}, {"DCA 1-16", 76, 16},};
+		{"CH 1-12", 0, 12, 268}, {"CH 13-24", 12, 12, 268}, {"CH 25-36", 24, 12, 268},
+		{"CH 37-40", 36, 4, 92},
+		{"CH 1-16", 0, 16, 356}, {"CH 17-32", 16, 16, 356}, {"CH 33-40", 32, 8, 180},
+		{"AUX 1-8", 40, 8, 888},
+		{"BUS 1-8", 48, 8, 180}, {"BUS 9-16", 56, 8, 180}, {"BUS 1-16", 48, 16, 356},
+		{"MAIN 1-4", 64, 4, 92}, {"MTX 1-8", 68, 8, 168}, {"DCA 1-16", 76, 16, 132}};
 #define NBANK ((int)(sizeof(BANKS) / sizeof(Bank)))
 
 #define GROUP  4
-#define NSTRIP 4 * GROUP /* max number of strips shown at once (4 groups of 4) */
+#define NSTRIP (4 * GROUP) /* max number of strips shown at once (4 groups of 4) */
 
 /* ---- layout (pixels) ----------------------------------------------------- */
-#define WPANEL_VERSION "0.1.5"
+#define WPANEL_VERSION "0.1.6"
 #define WPANEL_TITLE   "wpanel - (c) 2026 - Patrick-Gilles Maillot - v " WPANEL_VERSION
 
 #define STRIP_W      90
@@ -208,6 +276,16 @@ static const Bank BANKS[] = {
 #define RIGHT_PAD    X_MARGIN     /* space right of the last strip's buttons: same as the left X_MARGIN */
 #define BOTTOM_PAD   6            /* space below the status line */
 
+/* cached artwork (sprites) geometry */
+#define MTR_W        (W_BTN + 4)  /* meter panel sprite width                  */
+#define GR_W         74           /* DYN / GATE row sprite width               */
+#define GR_H         14           /* DYN / GATE row sprite height              */
+#define SPR_H        (H_METER + 6 * GR_H)
+#define FSP_X        26           /* fader scale sprite: x offset in the strip */
+#define FSP_W        54
+#define FSP_Y        (Y_FDR_TOP - 8)
+#define FSP_H        (H_FDR + 16)
+
 enum {
 	ID_IP = 101,
 	ID_CONNECT,
@@ -215,10 +293,10 @@ enum {
 	ID_CLEARSOLO,
 	ID_STATUS,
 	ID_SELLBL,
-	ID_TIMER,
 	ID_BANK0 = 300
 };
 #define WM_STARTUP   (WM_APP + 1)
+#define WM_METERS    (WM_APP + 2)
 
 #define C_BG        RGB(204, 201, 194)
 #define C_DARK      RGB( 64,  64,  68)
@@ -254,14 +332,13 @@ RGB(224, 224, 224)  /* 18   */
 };
 
 /* Fader law read off the console's scale: dB -> 0..1 handle position. */
-static const double SC_DB[] =
-		{-90, -60, -50, -40, -30, -20, -10, -5, 0, 5, 10};
-static const double SC_T[] = {0, .061, .122, .183, .246, .373, .498, .622,
-		.751, .878, 1.0};
+static const double SC_DB[] = {-90, -60, -50, -40, -30, -20, -10, -5, 0, 5, 10};
+static const double SC_T[] = {0, .061, .122, .183, .246, .373, .498, .622, .751, .878, 1.0};
 #define NSC ((int)(sizeof SC_DB / sizeof SC_DB[0]))
 static const int SCALE_LABELS[] = {10, 5, 0, -5, -10, -20, -30, -40, -50, -60};
 
 /* ---- state -------------------------------------------------------------- */
+static int Mainloop = 1;
 static HWND g_metermode;
 static HWND g_wnd, g_ip, g_clrsolo, g_connect, g_status, g_sellbl, g_bankbtn[NBANK];
 static HFONT g_font, g_bold, g_small, g_smallbold, g_tiny;
@@ -274,50 +351,109 @@ static int g_bank = 0;  /* current bank                 */
 static int g_base = 0;  /* source shown on strip 0      */
 static int g_nvis = 12; /* strips in use in this bank   */
 
-/* per-strip values (indexed by strip 0..11, not by source) */
-static int g_mute[NSTRIP], g_solo[NSTRIP], g_col[NSTRIP]; /* -1 = unknown */
-static int g_led[NSTRIP]; /* scribble light: -1 unknown, 0 off, 1 on */
-static float g_fdr[NSTRIP]; /* dB */
-static int g_fdr_ok[NSTRIP];
-static char g_name[NSTRIP][S_STRINGS];
-static int g_name_dirty[NSTRIP]; /* re-read this name from the console */
+/* per-SOURCE values (indexed by source 0..NSRC-1): the console pushes every change,
+ * so they stay current for sources that are not on screen, and a bank change
+ * does not need to read them again. */
+static int g_mute[NSRC], g_solo[NSRC], g_col[NSRC]; /* -1 = unknown */
+static int g_led[NSRC];   /* scribble light: -1 unknown, 0 off, 1 on */
+static float g_fdr[NSRC]; /* dB */
+static int g_fdr_ok[NSRC];
+static char g_name[NSRC][S_STRINGS];
+static int g_name_ok[NSRC];    /* g_name holds a value read from / pushed by the console */
+static int g_name_dirty[NSRC]; /* re-read this name from the console */
+static int g_dirty_any;        /* at least one g_name_dirty is set */
+static int g_link[NSRC];       /* link to source: -1 unknown, else the clink value */
+static int g_dyn_on[NSRC], g_gate_on[NSRC]; /* processor enabled: -1 unknown, 0, 1 */
+static DWORD g_loaded_at[NSRC]; /* tick count of the last full read of the source, 0 = never */
 
-/* meters (per strip) */
+/* per-STRIP meter values (only the sources on screen are metered) */
 #define NO_LEVEL (-128.0f)
-static int g_link[NSTRIP]; /* link to source: -1 unknown, else the clink value */
-static int g_dyn_on[NSTRIP], g_gate_on[NSTRIP]; /* processor enabled: -1 unknown, 0, 1 */
 static int g_gate_eng[NSTRIP], g_dyn_eng[NSTRIP]; /* engaged (gating / reducing) now */
 static int g_meter_post; /* 0 = PRE fader (input), 1 = POST (output) */
 static int g_clip_shown[NSTRIP][2]; /* CLIP LED state last drawn */
-static int g_meter_dirty; /* meter values changed, repaint due */
-static DWORD g_meter_drawn; /* tick of the last meter repaint   */
+static unsigned int g_meter_mask;   /* strips whose meter must be repainted */
+static DWORD g_meter_paint_t;       /* tick count of the last meter repaint request */
 static DWORD g_clip_until[NSTRIP][2]; /* tick count until which CLIP stays lit */
 static float g_lvl[NSTRIP][2]; /* level in dB (left, right)       */
 static float g_gate_gr[NSTRIP], g_dyn_gr[NSTRIP]; /* gain reduction in dB (>= 0)     */
-static int g_meter_ok; /* a meter request is active       */
 static int g_meter_port_ok; /* UDP port for meter data is set  */
 static int g_meter_id; /* id of the current request       */
-static DWORD g_meter_renew;
-
 static int g_sel = -1;     /* selected source, 0..75 (0 = CH 1) */
-static char g_selname[S_STRINGS]; /* its name, when it is not on screen */
-//static DWORD g_last_sync; /* optional redraw-all */
 
 /* mouse interaction state */
 static int g_drag = -1; /* strip whose fader is being dragged */
 static int g_drag_dy; /* grab offset inside the handle (px) */
-static float g_drag_sent; /* last dB value sent while dragging  */
+static float g_drag_last; /* last dB value computed while dragging */
+static int g_drag_pend;   /* g_drag_last still has to be sent      */
 static HWND g_edit; /* inline name editor, or NULL        */
 static int g_edit_strip = -1;
 static int g_edit_commit;
 static WNDPROC g_edit_oldproc;
 
-/* discovery results */
+/* back buffer and cached artwork */
+static HDC g_mem, g_spr, g_sprf;
+static HBITMAP g_membmp, g_sprbmp, g_sprfbmp;
+static int g_mem_w, g_mem_h;
 
 static double fader_t(double db); /* defined with the drawing code */
 static int fader_y(double t);
 static void finish_edit(void);
-static void start_meters(void);
+static void refresh_name_col(int s, int name_only);
+static void update_clrsolo(void);
+
+
+/* ---- meter reading thread ----------------------------------------------- */
+/* The thread owns the UDP meter socket. It keeps the request alive, always drains
+ * the socket, and publishes at most one frame at a time (g_mlen != 0 means the
+ * GUI thread has not consumed mBuf yet: newer frames are then dropped). */
+static HANDLE g_mthread;
+static volatile LONG g_mrun;
+static volatile LONG g_mlen;      /* bytes of meter data waiting in mBuf, 0 = free */
+static unsigned char mBuf[2048];
+
+static DWORD WINAPI meter_thread(LPVOID arg) {
+	unsigned char scratch[2048];
+	DWORD last_renew = GetTickCount();
+	(void) arg;
+
+	while (g_mrun) {
+		DWORD t0 = GetTickCount();
+		int n;
+
+		if (t0 - last_renew >= METER_RENEW_MS) { /* request lasts 5 s on the console */
+			wRenewMeters(g_meter_id);
+			last_renew = t0;
+		}
+		if (g_mlen == 0) {
+			n = wGetMeters(mBuf, (int) sizeof mBuf, METER_WAIT_US);
+			if (n > 0) {
+				InterlockedExchange(&g_mlen, n);
+				PostMessage(g_wnd, WM_METERS, 0, 0);
+			}
+		} else {
+			n = wGetMeters(scratch, (int) sizeof scratch, METER_WAIT_US); /* keep the socket drained */
+		}
+		if (n <= 0 && GetTickCount() - t0 < 10) Sleep(20); /* returned at once: error, not a timeout */
+	}
+	return 0;
+}
+
+static void stop_meter_thread(void) {
+	if (g_mthread) {
+		g_mrun = 0;
+		WaitForSingleObject(g_mthread, 2000);
+		CloseHandle(g_mthread);
+		g_mthread = NULL;
+	}
+	InterlockedExchange(&g_mlen, 0);
+}
+
+static void start_meter_thread(void) {
+	stop_meter_thread();
+	g_mrun = 1;
+	g_mthread = CreateThread(NULL, 0, meter_thread, NULL, 0, NULL);
+	if (!g_mthread) g_mrun = 0;
+}
 
 /* ---- small helpers ------------------------------------------------------ */
 static int strip_x(int i) {
@@ -355,24 +491,60 @@ static void set_status(const char *msg) {
 	SetWindowTextA(g_status, msg);
 }
 
-static void invalidate_strip(int i) {
+/* ---- zones of a strip: used to repaint only what changed, and by paint() to
+ * draw only what is dirty. ---------------------------------------------------- */
+enum {ZV_SCRIB, ZV_SEL, ZV_SELTOP, ZV_SOLO, ZV_METER, ZV_MUTE, ZV_FDR};
+
+static void zone_rect(int i, int zone, RECT *r) {
+	int sx = strip_x(i), bx = sx + X_BTN;
+
+	switch (zone) {
+	case ZV_SCRIB:  /* scribble strip with its selection outline */
+		r->left = sx + 1;  r->right = sx + STRIP_W - 1;
+		r->top = Y_SCRIB - 3;  r->bottom = Y_SCRIB + H_SCRIB + 3;
+		break;
+	case ZV_SEL:
+		r->left = bx;  r->right = bx + W_BTN;
+		r->top = Y_SEL;  r->bottom = Y_SEL + H_SEL;
+		break;
+	case ZV_SELTOP: /* scribble + SELECT: what a change of selection touches */
+		r->left = sx + 1;  r->right = sx + STRIP_W - 1;
+		r->top = Y_SCRIB - 3;  r->bottom = Y_SEL + H_SEL;
+		break;
+	case ZV_SOLO:
+		r->left = bx;  r->right = bx + W_BTN;
+		r->top = Y_SOLO;  r->bottom = Y_SOLO + H_SOLO;
+		break;
+	case ZV_METER:
+		r->left = bx - 2;  r->right = bx + W_BTN + 2;
+		r->top = Y_METER;  r->bottom = Y_METER + H_METER;
+		break;
+	case ZV_MUTE:
+		r->left = bx;  r->right = bx + W_BTN;
+		r->top = Y_MUTE;  r->bottom = Y_MUTE + H_MUTE;
+		break;
+	default:        /* ZV_FDR: track, scale, handle and numeric readout */
+		r->left = sx + 8;  r->right = sx + STRIP_W;
+		r->top = Y_FDR_TOP - 16;  r->bottom = Y_FDR_READ + H_FDR_READ + 1;
+		break;
+	}
+}
+
+static void invalidate_zone_i(int i, int zone) {
 	RECT r;
-	r.left = strip_x(i) - 2;
-	r.right = strip_x(i) + STRIP_W + 2;
-	r.top = STRIP_TOP;
-	r.bottom = STRIP_BOT + 2;
+	zone_rect(i, zone, &r);
 	InvalidateRect(g_wnd, &r, FALSE);
+}
+
+/* Repaint a zone of the strip that shows source s, if it is on screen. */
+static void invalidate_zone(int s, int zone) {
+	int i = s - g_base;
+	if (i >= 0 && i < g_nvis) invalidate_zone_i(i, zone);
 }
 
 static void invalidate_all(void) {
 	RECT r = {0, STRIP_TOP, client_width(g_nvis), STRIP_BOT + 2};
 	InvalidateRect(g_wnd, &r, FALSE);
-}
-
-/* Repaint the strip that shows source s, if it is on screen. */
-static void invalidate_src(int s) {
-	int i = s - g_base;
-	if (i >= 0 && i < g_nvis) invalidate_strip(i);
 }
 
 /* Short number shown on a strip: "1".."40" channels, "A1".. aux, "B1".. bus, "M1".. main, "MX1".. matrix. */
@@ -397,76 +569,75 @@ static void index_label(int idx, char *out, size_t n) {
 
 static void update_sel_label(void) {
 	char lbl[32], text[96];
-	const char *name;
-	int vis = g_sel - g_base;
 
 	if (!g_connected || g_sel < 0) {
 		SetWindowTextA(g_sellbl, "Selected:\r\n--");
 		return;
 	}
+	if (!g_name_ok[g_sel]) refresh_name_col(g_sel, 1); /* one read, only if the name was never seen */
 	index_label(g_sel, lbl, sizeof lbl);
-	name = (vis >= 0 && vis < g_nvis) ? g_name[vis] : g_selname;
-	if (name[0]) snprintf(text, sizeof text, "Selected:\r\n%s (%s)", lbl, name);
-	else         snprintf(text, sizeof text, "Selected:\r\n%s", lbl);
+	if (g_name[g_sel][0]) snprintf(text, sizeof text, "Selected:\r\n%s (%s)", lbl, g_name[g_sel]);
+	else                  snprintf(text, sizeof text, "Selected:\r\n%s", lbl);
 	SetWindowTextA(g_sellbl, text);
 }
 
-/* ---- setters (repaint only what changed) --------------------------------- */
-static void set_mute(int i, int v) {
-	if (g_mute[i] != v) {
-		g_mute[i] = v;
-		invalidate_strip(i);
+/* ---- setters (repaint only what changed, only the zone concerned) --------- */
+static void set_mute(int s, int v) {
+	if (g_mute[s] != v) {
+		g_mute[s] = v;
+		invalidate_zone(s, ZV_MUTE);
 	}
 }
-static void set_solo(int i, int v) {
-	if (g_solo[i] != v) {
-		g_solo[i] = v;
-		invalidate_strip(i);
+static void set_solo(int s, int v) {
+	if (g_solo[s] != v) {
+		g_solo[s] = v;
+		invalidate_zone(s, ZV_SOLO);
 	}
 }
-static void set_dyn_on(int i, int v) {
-	if (g_dyn_on[i] != v) {
-		g_dyn_on[i] = v;
-		invalidate_strip(i);
+static void set_dyn_on(int s, int v) {
+	if (g_dyn_on[s] != v) {
+		g_dyn_on[s] = v;
+		invalidate_zone(s, ZV_METER);
 	}
 }
-static void set_gate_on(int i, int v) {
-	if (g_gate_on[i] != v) {
-		g_gate_on[i] = v;
-		invalidate_strip(i);
+static void set_gate_on(int s, int v) {
+	if (g_gate_on[s] != v) {
+		g_gate_on[s] = v;
+		invalidate_zone(s, ZV_METER);
 	}
 }
-static void set_link(int i, int v) {
-	if (g_link[i] != v) {
-		g_link[i] = v;
-		invalidate_strip(i);
+static void set_link(int s, int v) {
+	if (g_link[s] != v) {
+		g_link[s] = v;
+		invalidate_zone(s, ZV_SCRIB);
 	}
 }
-static void set_led(int i, int v) {
-	if (g_led[i] != v) {
-		g_led[i] = v;
-		invalidate_strip(i);
+static void set_led(int s, int v) {
+	if (g_led[s] != v) {
+		g_led[s] = v;
+		invalidate_zone(s, ZV_SCRIB);
 	}
 }
-static void set_col(int i, int v) {
-	if (g_col[i] != v) {
-		g_col[i] = v;
-		invalidate_strip(i);
+static void set_col(int s, int v) {
+	if (g_col[s] != v) {
+		g_col[s] = v;
+		invalidate_zone(s, ZV_SCRIB);
 	}
 }
 
-static void set_fdr(int i, float v) {
-	if (g_fdr_ok[i] && ((g_fdr[i] < v + EPSIL) && (g_fdr[i] > v - EPSIL))) return;
-	g_fdr[i] = v;
-	g_fdr_ok[i] = 1;
-	invalidate_strip(i);
+static void set_fdr(int s, float v) {
+	if (g_fdr_ok[s] && ((g_fdr[s] < v + EPSIL) && (g_fdr[s] > v - EPSIL))) return;
+	g_fdr[s] = v;
+	g_fdr_ok[s] = 1;
+	invalidate_zone(s, ZV_FDR);
 }
 
-static void set_name(int i, const char *s) {
-	if (strncmp(g_name[i], s, sizeof g_name[i] - 1) == 0) return;
-	snprintf(g_name[i], sizeof g_name[i], "%s", s);
-	invalidate_strip(i);
-	if (g_sel == g_base + i) update_sel_label();
+static void set_name(int s, const char *str) {
+	g_name_ok[s] = 1;
+	if (strncmp(g_name[s], str, sizeof g_name[s] - 1) == 0) return;
+	snprintf(g_name[s], sizeof g_name[s], "%s", str);
+	invalidate_zone(s, ZV_SCRIB);
+	if (g_sel == s) update_sel_label();
 }
 
 /* wapi reports the selected strip with the console's own numbering, 1..76
@@ -476,71 +647,56 @@ static int sel_index(int v) {
 	return (v >= 1 && v <= 76) ? v - 1 : -1;
 }
 
-/* The selected source's name, when it is not one of the strips on screen. */
-static void refresh_selname(void) {
-	char buf[S_STRINGS];
-	int vis = g_sel - g_base;
-
-	g_selname[0] = '\0';
-	if (!g_connected || g_sel < 0 || g_sel >= NSRC) return;
-	if (vis >= 0 && vis < g_nvis) return;
-	if (wGetTokenStringTimed(SRC[g_sel].name, buf, RESYNC_WAIT_US) == WSUCCESS) snprintf(g_selname, sizeof g_selname, "%s", buf);
-}
-
 static void set_sel(int idx) {
 	int old = g_sel;
 	if (idx == g_sel) return;
 	g_sel = idx;
-	invalidate_src(old);
-	invalidate_src(idx);
-	refresh_selname();
+	if (old >= 0) invalidate_zone(old, ZV_SELTOP);
+	if (idx >= 0) invalidate_zone(idx, ZV_SELTOP);
 	update_sel_label();
 }
 
-static void reset_strips(void) {
-	for (int i = 0; i < NSTRIP; i++) {
-		g_mute[i] = g_solo[i] = g_col[i] = g_led[i] = -1;
-		g_fdr_ok[i] = 0;
-		g_fdr[i] = 0;
-		g_name[i][0] = '\0';
-		g_name_dirty[i] = 0;
-		g_lvl[i][0] = g_lvl[i][1] = NO_LEVEL;
-		g_clip_until[i][0] = g_clip_until[i][1] = 0;
-		g_gate_gr[i] = g_dyn_gr[i] = 0.0f;
-		g_gate_eng[i] = g_dyn_eng[i] = 0;
-		g_dyn_on[i] = g_gate_on[i] = -1;
-		g_link[i] = -1;
-	}
-}
-
-/* Forget meter values (after switching PRE/POST). */
+/* Forget meter values (after switching PRE/POST, changing bank, connecting). */
 static void reset_strips_meters(void) {
 	for (int i = 0; i < NSTRIP; i++) {
 		g_lvl[i][0] = g_lvl[i][1] = NO_LEVEL;
 		g_clip_until[i][0] = g_clip_until[i][1] = 0;
+		g_clip_shown[i][0] = g_clip_shown[i][1] = 0;
 		g_gate_gr[i] = g_dyn_gr[i] = 0.0f;
 		g_gate_eng[i] = g_dyn_eng[i] = 0;
 	}
+	g_meter_mask = 0;
 	invalidate_all();
 }
 
+/* Forget everything known about the console. */
 static void reset_data(void) {
+	for (int s = 0; s < NSRC; s++) {
+		g_mute[s] = g_solo[s] = g_col[s] = g_led[s] = -1;
+		g_fdr_ok[s] = 0;
+		g_fdr[s] = 0;
+		g_name[s][0] = '\0';
+		g_name_ok[s] = 0;
+		g_name_dirty[s] = 0;
+		g_dyn_on[s] = g_gate_on[s] = -1;
+		g_link[s] = -1;
+		g_loaded_at[s] = 0;
+	}
+	g_dirty_any = 0;
 	g_stat_solo = -1;
-	reset_strips();
 	g_sel = -1;
-	g_selname[0] = '\0';
+	reset_strips_meters();
 }
 
 /* ---- connection --------------------------------------------------------- */
-static void update_clrsolo(void);
 
 static void disconnect(const char *why) {
-	KillTimer(g_wnd, ID_TIMER);
+	stop_meter_thread(); /* before wClose(): the thread uses the session */
 	if (g_connected) wClose();
 	g_connected = 0;
-	g_meter_ok = 0;
 	g_meter_port_ok = 0;
 	g_drag = -1;
+	g_drag_pend = 0;
 	g_edit_commit = 0; /* drop any half-typed name */
 	finish_edit();
 	reset_data();
@@ -551,41 +707,185 @@ static void disconnect(const char *why) {
 	update_clrsolo(); /* back to grey */
 }
 
-/* Read one strip's color/led */
-static void refresh_col(int i) {
-	int v;
-	if (wGetTokenIntTimed(TOK(i).dcol, &v, RESYNC_WAIT_US) == WSUCCESS) set_col(i, v);
-	if (wGetTokenIntTimed(TOK(i).led, &v, RESYNC_WAIT_US) == WSUCCESS) set_led(i, v ? 1 : 0); /* no $led token exists */
-}
-/* Read on strip's name */
-static void refresh_name(int i) {
+
+/* Read one source's / color & name */
+static void refresh_name_col(int s, int name_only) {
 	char buf[S_STRINGS];
-	if (wGetTokenStringTimed(TOK(i).dname, buf, RESYNC_WAIT_US) == WSUCCESS) set_name(i, buf);
+	if (wGetTokenStringTimed(SRC[s].dname, buf, RESYNC_WAIT_US) == WSUCCESS) set_name(s, buf);
+	if (name_only) return;
+	int v;
+	if (wGetTokenIntTimed(SRC[s].dcol, &v, RESYNC_WAIT_US) == WSUCCESS) set_col(s, v);
+	if (wGetTokenIntTimed(SRC[s].led, &v, RESYNC_WAIT_US) == WSUCCESS) set_led(s, v ? 1 : 0); /* no $led token exists */
 }
 
-/* Read every value of the visible strips from the console. The wapi getters
- * return WSUCCESS (1) when the value was read, so a timeout or error (0 or
- * negative) leaves the displayed value alone. Stops at the first or second token
- * that doesn't answer, so an unresponsive console can't freeze the window for long. */
-static void read_all(void) {
-	int i, v;
+/* Read every value of one source from the console. The wapi getters return
+ * WSUCCESS (1) when the value was read, so a timeout or error (0 or negative)
+ * leaves the displayed value alone. */
+static void read_source(int s) {
+	int v;
 	float f;
 
-	for (i = 0; i < g_nvis; i++) {
-		if (wGetTokenIntTimed(TOK(i).mute, &v, RESYNC_WAIT_US) == WSUCCESS) set_mute(i, v);
-		if (wGetTokenIntTimed(TOK(i).solo, &v, RESYNC_WAIT_US) == WSUCCESS) set_solo(i, v ? 1 : 0);
-		if (i != g_drag && wGetTokenFloatTimed(TOK(i).fdr, &f, RESYNC_WAIT_US) == WSUCCESS) set_fdr(i, f); /* don't fight the mouse */
-		if (HAS_DYN(g_base + i) && wGetTokenIntTimed(TOK(i).dyn_on, &v, RESYNC_WAIT_US) == WSUCCESS) set_dyn_on(i, v ? 1 : 0);
-		if (HAS_GATE(g_base + i) && wGetTokenIntTimed(TOK(i).gate_on, &v, RESYNC_WAIT_US) == WSUCCESS) set_gate_on(i, v ? 1 : 0);
-		if (HAS_LINK(g_base + i) && wGetTokenIntTimed(TOK(i).clink, &v, RESYNC_WAIT_US) == WSUCCESS) set_link(i, v ? 1 : 0);
-		refresh_name(i);
-		refresh_col(i);
-	}
-	if (wGetTokenIntTimed($STAT_SOLO, &v, RESYNC_WAIT_US) == WSUCCESS) g_stat_solo = v ? 1 : 0;
-	if (wGetTokenIntTimed($CTL_$STAT_SELIDX, &v, RESYNC_WAIT_US) == WSUCCESS) set_sel(sel_index(v));
+	if (wGetTokenIntTimed(SRC[s].mute, &v, RESYNC_WAIT_US) == WSUCCESS) set_mute(s, v);
+	if (wGetTokenIntTimed(SRC[s].solo, &v, RESYNC_WAIT_US) == WSUCCESS) set_solo(s, v ? 1 : 0);
+	if (!(g_drag >= 0 && s == g_base + g_drag) /* don't fight the mouse */
+			&& wGetTokenFloatTimed(SRC[s].fdr, &f, RESYNC_WAIT_US) == WSUCCESS) set_fdr(s, f);
+	if (HAS_DYN(s) && wGetTokenIntTimed(SRC[s].dyn_on, &v, RESYNC_WAIT_US) == WSUCCESS) set_dyn_on(s, v ? 1 : 0);
+	if (HAS_GATE(s) && wGetTokenIntTimed(SRC[s].gate_on, &v, RESYNC_WAIT_US) == WSUCCESS) set_gate_on(s, v ? 1 : 0);
+	if (HAS_LINK(s) && wGetTokenIntTimed(SRC[s].clink, &v, RESYNC_WAIT_US) == WSUCCESS) set_link(s, v ? 1 : 0);
+	refresh_name_col(s, 0);
+	g_loaded_at[s] = GetTickCount();
+	if (g_loaded_at[s] == 0) g_loaded_at[s] = 1;
 }
 
+/* Bring the visible strips up to date. Sources already known (and kept current by
+ * the console's events) are not read again, unless their data is older than STALE_MS:
+ * changing bank to a bank seen before costs no network traffic. */
+static void read_all(void) {
+	int i, s, v;
+	DWORD now = GetTickCount();
 
+	for (i = 0; i < g_nvis; i++) {
+		s = g_base + i;
+		if (g_loaded_at[s] == 0 || now - g_loaded_at[s] > STALE_MS) read_source(s);
+	}
+	if (g_stat_solo < 0 && wGetTokenIntTimed($STAT_SOLO, &v, RESYNC_WAIT_US) == WSUCCESS) g_stat_solo = v ? 1 : 0;
+	if (g_sel < 0 && wGetTokenIntTimed($CTL_$STAT_SELIDX, &v, RESYNC_WAIT_US) == WSUCCESS) set_sel(sel_index(v));
+}
+
+/* ---- meters (wapi metering API) ------------------------------------------ */
+/* Bit of the wMid request mask of the V2 meter family for source s (console
+ * strip index); its records add the gate LED and the dyn state. */
+static int meter_bit(int s) {
+	if (s >= 76) return 80 + (s - 76); /* DCA (V1 family, bytes 10-11): in/out words only */
+	/* The 30-byte table in the documentation puts the V2 families at bytes 20-29; */
+	if (s < 40) return 160 + s;        /* channel V2: bytes 20-24 */
+	if (s < 48) return 200 + (s - 40); /* aux V2:     byte 25     */
+	if (s < 64) return 208 + (s - 48); /* bus V2:     bytes 26-27 */
+	if (s < 68) return 224 + (s - 64); /* main V2:    byte 28     */
+	return 232 + (s - 68);             /* matrix V2:  byte 29     */
+}
+
+/* Ask the console for the meters of the strips on screen. Called after
+ * connecting and whenever the bank changes. */
+static int eval_meters_bits(void) {
+	unsigned char mb[30]; /* meter selection bit mask (30 bytes) */
+	int i, s;
+
+	memset(mb, 0, sizeof mb); /* only the V2 meter families are used */
+	for (i = 0; i < g_nvis; i++) {
+		s = meter_bit(g_base + i);
+		mb[s >> 3] |= (unsigned char) (0x80 >> (s & 7));
+	}
+	/* meter request according to bits built above */
+	if (wSetMetersRequest(g_meter_id, mb) != WSUCCESS) {
+		set_status("Meters ID request refused, try reconnecting.");
+		return 0;
+	}
+	return 1;
+}
+
+static int be16(const unsigned char *p) {
+	return (short) ((p[0] << 8) | p[1]);
+}
+
+/* What a level meter shows is the number of lit LEDs (0..6): compare that, not the dB value. */
+static inline int led_count(float db) {
+	return (db >= -60.0f) + (db >= -30.0f) + (db >= -18.0f) + (db >= -12.0f) + (db >= -6.0f) + (db >= CLIP_DB);
+}
+
+/* Width in pixels of a gain-reduction bar (what is drawn). */
+static inline int gr_px(float gr, float full) {
+	int w = (int) (gr / full * 35.0f + 0.5f);
+	return w > 35 ? 35 : w < 0 ? 0 : w;
+}
+
+/* CLIP hold: 0 means "never set" (also safe when the tick count wraps). */
+static inline int clip_active(DWORD until, DWORD now) {
+	return until != 0 && (int) (until - now) > 0;
+}
+
+/* One meter datagram: <request id, 4 bytes> then, for each strip on screen in
+ * order, a V2 record of 11 big-endian 16-bit words:
+ *   0 input L, 1 input R, 2 output L, 3 output R   (1/256 dB)
+ *   4 gate key, 5 gate gain, 6 gate LED (0/1)
+ *   7 dyn key,  8 dyn gain,  9 dyn state (0/1), 10 automix gain
+ * Gains: 1.0 (256) = 20 dB of reduction.
+ * Strips whose drawn meter changes are flagged in g_meter_mask. */
+#define V2_WORDS 11
+static void parse_meters(const unsigned char *buf, int len) {
+	int id, rec, i, k;
+	DWORD now = GetTickCount();
+
+	if (len < 4 || g_nvis <= 0) return;
+	id = (buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3];
+	if (id != g_meter_id) return;
+	rec = (len - 4) / g_nvis; /* bytes of meter data per strip */
+	if (rec < (HAS_DYN(g_base) ? V2_WORDS * 2 : 8)) return; /* a DCA record is 4 words: pre L/R, post L/R */
+
+	for (i = 0; i < g_nvis; i++) {
+		const unsigned char *d = buf + 4 + i * rec;
+		int s = g_base + i;
+		int dyn = HAS_DYN(s), gate = HAS_GATE(s); /* DCA records stop after the four levels */
+		float v[2];
+		float gg = dyn ? fabsf((float) be16(d + 10)) / 256.0f * 20.0f : 0.0f;
+		float dg = dyn ? fabsf((float) be16(d + 16)) / 256.0f * 20.0f : 0.0f;
+		float ng, nd;
+		int ge, de, changed = 0;
+
+		if (g_meter_post) {
+			v[0] = (float) be16(d + 4) / 256.0f;
+			v[1] = (float) be16(d + 6) / 256.0f;
+		} else {
+			v[0] = (float) be16(d + 0) / 256.0f;
+			v[1] = (float) be16(d + 2) / 256.0f;
+		}
+		for (k = 0; k < 2; k++) {
+			int cl;
+			if (v[k] >= CLIP_DB) g_clip_until[i][k] = now + CLIP_HOLD_MS;
+			if (led_count(v[k]) != led_count(g_lvl[i][k])) changed = 1;
+			cl = clip_active(g_clip_until[i][k], now); /* did the held CLIP LED change state? */
+			if (cl != g_clip_shown[i][k]) {
+				g_clip_shown[i][k] = cl;
+				changed = 1;
+			}
+			g_lvl[i][k] = v[k];
+		}
+		ng = (gate && gg < 100.0f) ? gg : 0.0f;
+		nd = dg < 100.0f ? dg : 0.0f;
+		ge = gate && be16(d + 12) == 1;
+		de = dyn && be16(d + 18) == 1;
+		if (gr_px(ng, 20.0f) != gr_px(g_gate_gr[i], 20.0f) || (ng > 0.3f) != (g_gate_gr[i] > 0.3f) || ge != g_gate_eng[i]
+				|| gr_px(nd, 18.0f) != gr_px(g_dyn_gr[i], 18.0f) || (nd > 0.3f) != (g_dyn_gr[i] > 0.3f) || de != g_dyn_eng[i])
+			changed = 1;
+		g_gate_gr[i] = ng;
+		g_dyn_gr[i] = nd;
+		g_gate_eng[i] = ge;
+		g_dyn_eng[i] = de;
+		if (changed) g_meter_mask |= 1u << i;
+	}
+}
+
+/* Turn the flagged strips into repaints, at most one batch every METER_PAINT_MS. */
+static void flush_meter_paint(void) {
+	DWORD now = GetTickCount();
+	int i;
+
+	if (!g_meter_mask || now - g_meter_paint_t < METER_PAINT_MS) return;
+	for (i = 0; i < g_nvis; i++)
+		if (g_meter_mask & (1u << i)) invalidate_zone_i(i, ZV_METER);
+	g_meter_mask = 0;
+	g_meter_paint_t = now;
+}
+
+/* A frame is waiting (WM_METERS): use it, then free the buffer for the next one. */
+static void meter_pump(void) {
+	LONG n = g_mlen;
+
+	if (n <= 0) return;
+	if (g_connected && n == BANKS[g_bank].mRef) parse_meters(mBuf, (int) n); /* skips frames of the previous bank */
+	InterlockedExchange(&g_mlen, 0);
+	flush_meter_paint();
+}
 
 /* ---- connecting ---------------------------------------------------------- */
 /* With an empty address, wOpen() searches the local network itself, connects to
@@ -607,155 +907,29 @@ static void do_connect(void) {
 	UpdateWindow(g_status);
 
 /* wOpen() returns WSUCCESS (1) on success, a negative werror code otherwise. */
-	if (wOpen(ip) != WSUCCESS) {;
+	if (wOpen(ip) != WSUCCESS) {
 		set_status( searching ? "No WING found. Type its IP address." : "Could not connect. Check IP and network.");
 		return;
 	}
 	if (searching) SetWindowTextA(g_ip, ip); /* show the address that was found */
 	g_connected = 1;
 	SetWindowTextA(g_connect, "Disconnect");
-	read_all();
-	update_sel_label();
-	set_status("Connected.");
-
-	start_meters(); /* may replace the status if meters fail */
-//	g_last_sync = GetTickCount(); /* optional redraw-all */
-	SetTimer(g_wnd, ID_TIMER, TICK_MS, NULL);
-}
-
-/* ---- meters (wapi metering API) ------------------------------------------ */
-static void invalidate_meters(void) {
-	RECT r;
-	r.left = strip_x(0) - 2;
-	r.right = strip_x(g_nvis > 0 ? g_nvis - 1 : 0) + STRIP_W + 2;
-	r.top = Y_METER;
-	r.bottom = Y_METER + H_METER;
-	InvalidateRect(g_wnd, &r, FALSE);
-}
-
-/* Ask the console for the meters of the strips on screen. Called after
- * connecting and whenever the bank changes. */
-/* Bit of the wMid request mask of the V2 meter family for source s (console
- * strip index); its records add the gate LED and the dyn state. */
-static int meter_bit(int s) {
-	if (s >= 76) return 80 + (s - 76); /* DCA (V1 family, bytes 10-11): in/out words only */
-	/* The 30-byte table in the documentation puts the V2 families at bytes 20-29; */
-	if (s < 40) return 160 + s;        /* channel V2: bytes 20-24 */
-	if (s < 48) return 200 + (s - 40); /* aux V2:     byte 25     */
-	if (s < 64) return 208 + (s - 48); /* bus V2:     bytes 26-27 */
-	if (s < 68) return 224 + (s - 64); /* main V2:    byte 28     */
-	return 232 + (s - 68);             /* matrix V2:  byte 29     */
-}
-
-static void start_meters(void) {
-	unsigned char mb[30]; /* meter selection bit mask (30 bytes) */
-	int i, s;
-
-	g_meter_ok = 0;
-	if (!g_connected) return;
 
 	/* Set id and port based on time for meter requests */
-	g_meter_id = (time(NULL) % 5000) + 10000;
-	if (wMeterUDPPort(g_meter_id) == WSUCCESS) g_meter_port_ok = 1;
-	if (!g_meter_port_ok) {
+	g_meter_id = (int) (time(NULL) % 5000) + 10000;
+	if (wMeterUDPPort(g_meter_id) == WSUCCESS) {
+		g_meter_port_ok = 1;
+		if (eval_meters_bits()) start_meter_thread();
+		read_all();
+		update_sel_label();
+		set_status("Connected.");
+	} else  {
 		set_status("Meters port access refused, try reconnecting.");
 		return;
 	}
-
-	memset(mb, 0, sizeof mb); /* only the V2 meter families are used */
-	for (i = 0; i < g_nvis; i++) {
-		s = meter_bit(g_base + i);
-		mb[s >> 3] |= (unsigned char) (0x80 >> (s & 7));
-	}
-	/* Set id to p (port #) for meter requests */
-	if (wSetMetersRequest(g_meter_id, mb) == WSUCCESS) {
-		g_meter_ok = 1;
-		g_meter_renew = GetTickCount();
-	} else {
-		set_status("Meters ID request refused, try reconnecting.");
-	}
 }
 
-static int be16(const unsigned char *p) {
-	return (short) ((p[0] << 8) | p[1]);
-}
-
-/* One meter datagram: <request id, 4 bytes> then, for each strip on screen in
- * order, a V2 record of 11 big-endian 16-bit words:
- *   0 input L, 1 input R, 2 output L, 3 output R   (1/256 dB)
- *   4 gate key, 5 gate gain, 6 gate LED (0/1)
- *   7 dyn key,  8 dyn gain,  9 dyn state (0/1), 10 automix gain
- * Gains: 1.0 (256) = 20 dB of reduction. */
-#define V2_WORDS 11
-static void parse_meters(const unsigned char *buf, int len) {
-	int id, rec, i, k;
-	DWORD now = GetTickCount();
-
-	if (len < 4 || g_nvis <= 0) return;
-	id = (buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3];
-	if (id != g_meter_id) return;
-	rec = (len - 4) / g_nvis; /* bytes of meter data per strip */
-	if (rec < (HAS_DYN(g_base) ? V2_WORDS * 2 : 8)) return; /* a DCA record is 4 words: pre L/R, post L/R */
-
-	g_meter_dirty = 0;
-	for (i = 0; i < g_nvis; i++) {
-		const unsigned char *d = buf + 4 + i * rec;
-		float v[2], old[2];
-		int og = (int) g_gate_gr[i], od = (int) g_dyn_gr[i],
-				oge = g_gate_eng[i], ode = g_dyn_eng[i];
-		int dyn = HAS_DYN(g_base + i); /* DCA records stop after the four levels */
-		float gg = dyn ? fabsf((float) be16(d + 10)) / 256.0f * 20.0f : 0.0f;
-		float dg = dyn ? fabsf((float) be16(d + 16)) / 256.0f * 20.0f : 0.0f;
-
-		if (g_meter_post) {
-			v[0] = (float) be16(d + 4) / 256.0f;
-			v[1] = (float) be16(d + 6) / 256.0f;
-		} else {
-			v[0] = (float) be16(d + 0) / 256.0f;
-			v[1] = (float) be16(d + 2) / 256.0f;
-		}
-		for (k = 0; k < 2; k++) {/* instant rise, steady fall */
-			old[k] = g_lvl[i][k];
-			if (v[k] >= CLIP_DB) g_clip_until[i][k] = GetTickCount() + CLIP_HOLD_MS;
-			if ((v[k] < old[k] - EPSIL) || (v[k] > old[k] + EPSIL)) g_meter_dirty = 1;
-			{/* did the held CLIP LED change state? */
-				int cl = (int) (g_clip_until[i][k] - now) > 0;
-				if (cl != g_clip_shown[i][k]) {
-					g_clip_shown[i][k] = cl;
-					g_meter_dirty = 1;
-				}
-			}
-			g_lvl[i][k] = v[k];
-		}
-		g_gate_gr[i] = (HAS_GATE(g_base + i) && gg < 100.0f) ? gg : 0.0f;
-		g_dyn_gr[i] = dg < 100.0f ? dg : 0.0f;
-		g_gate_eng[i] = HAS_GATE(g_base + i) && be16(d + 12) == 1;
-		g_dyn_eng[i] = dyn && be16(d + 18) == 1;
-		if (og != (int) g_gate_gr[i] || od != (int) g_dyn_gr[i] || oge != g_gate_eng[i] || ode != g_dyn_eng[i])
-			g_meter_dirty = 1;
-	}
-}
-
-static void pump_meters(void) {
-	unsigned char buf[1024];
-	int len;
-	unsigned int ticknow = GetTickCount();
-
-	if (!g_meter_ok) return;
-	if (ticknow - g_meter_renew >= METER_RENEW_MS) {
-		wRenewMeters(g_meter_id); /* the console stops after 5 s otherwise */
-		g_meter_renew = ticknow;
-	}
-	if ((len = wGetMeters(buf, sizeof buf, METER_WAIT_US)) > 0) parse_meters(buf, len);
-
-	if (g_meter_dirty && ticknow - g_meter_drawn >= METER_PAINT_MS) {
-		g_meter_dirty = 0;        /* repaint only when something changed,   */
-		g_meter_drawn = ticknow;  /* and at most ~25 times per second       */
-		invalidate_meters();
-	}
-}
-
-/* ---- event loop (runs from the timer) ----------------------------------- */
+/* ---- event handling ------------------------------------------------------ */
 static int ev_int(const wTV *e) {
 	return e->type == F32 ? (int) e->d.fdata : e->d.idata;
 }
@@ -770,7 +944,7 @@ static void update_clrsolo(void) {
 
 	if (g_connected) {
 		active = (g_stat_solo == 1);
-		for (i = 0; i < g_nvis; i++) if (g_solo[i] == 1) active = 1;
+		for (i = 0; i < g_nvis; i++) if (g_solo[g_base + i] == 1) active = 1;
 	}
 	if (active != g_clr_shown) {
 		g_clr_shown = active;
@@ -779,7 +953,8 @@ static void update_clrsolo(void) {
 }
 
 static void handle_event(const wTV *e) {
-	int i;
+	TokEnt key, *t;
+	int s;
 
 	if (e->token == $CTL_$STAT_SELIDX) {
 		set_sel(sel_index(ev_int(e)));
@@ -791,76 +966,88 @@ static void handle_event(const wTV *e) {
 		return;
 	}
 
-	for (i = 0; i < g_nvis; i++) {/* only what is on screen */
-		if (e->token == TOK(i).mute) {set_mute(i, ev_int(e) ? 1 : 0); return;}
-		else if (e->token == TOK(i).solo) {set_solo(i, ev_int(e) ? 1 : 0); return;}
-		else if (e->token == TOK(i).dcol) {set_col(i, ev_int(e)); return;} /* $col: what is displayed */
-		else if (e->token == TOK(i).col) {g_name_dirty[i] = 1; return;} /* strip's own colour: re-read $col */
-		else if (e->token == TOK(i).led) {set_led(i, ev_int(e) ? 1 : 0); return;}
-		else if (HAS_DYN(g_base + i) && e->token == TOK(i).dyn_on) {set_dyn_on(i, ev_int(e) ? 1 : 0); return;}
-		else if (HAS_GATE(g_base + i) && e->token == TOK(i).gate_on) {set_gate_on(i, ev_int(e) ? 1 : 0); return;}
-		else if (HAS_LINK(g_base + i) && e->token == TOK(i).clink) {set_link(i, ev_int(e) ? 1 : 0); g_name_dirty[i] = 1; return;}
-		else if (e->token == TOK(i).fdr) {if (i != g_drag) set_fdr(i, ev_float(e)); return;}
-		else if (e->token == TOK(i).dname) {
-			/* $name is truly representing what's on WING scribbles */
-			set_name(i, (e->type == S32 && e->d.sdata) ? e->d.sdata : "");
-			return;
-		}
+	key.tok = (int) e->token;
+	t = (TokEnt*) bsearch(&key, g_tt, (size_t) g_ntt, sizeof(TokEnt), tt_find_cmp);
+	if (!t) return;
+	s = t->src;
+	switch (t->fld) {
+	case F_MUTE:  set_mute(s, ev_int(e) ? 1 : 0); break;
+	case F_SOLO:  set_solo(s, ev_int(e) ? 1 : 0); break;
+	case F_DCOL:  set_col(s, ev_int(e)); break; /* $col: what is displayed */
+	case F_COL:   g_name_dirty[s] = 1; g_dirty_any = 1; break; /* strip's own colour: re-read $col */
+	case F_LED:   set_led(s, ev_int(e) ? 1 : 0); break;
+	case F_DYN:   set_dyn_on(s, ev_int(e) ? 1 : 0); break;
+	case F_GATE:  set_gate_on(s, ev_int(e) ? 1 : 0); break;
+	case F_LINK:  set_link(s, ev_int(e) ? 1 : 0); g_name_dirty[s] = 1; g_dirty_any = 1; break;
+	case F_FDR:   if (!(g_drag >= 0 && s == g_base + g_drag)) set_fdr(s, ev_float(e)); break;
+	case F_DNAME: /* $name is truly representing what's on WING scribbles */
+		set_name(s, (e->type == S32 && e->d.sdata) ? e->d.sdata : "");
+		break;
+	default: break;
 	}
 }
 
-static void pump_events(void) {
-	wTV tv[MAX_EVENTS];
-	int n, k;
+/* Send the fader value that the mouse reached (at most once per tick while dragging). */
+static void flush_drag(void) {
+	if (g_drag >= 0 && g_drag_pend) {
+		g_drag_pend = 0;
+		if (g_connected) wSetTokenFloat(TOK(g_drag).fdr, g_drag_last);
+	}
+}
 
-	/* keep appclication subscribing to WING */
-	if (wKeepAlive() < 0)disconnect("Connection lost.");
-	/* read events (if any) */
-	if ((n = wGetParsedEventsTimed(tv, MAX_EVENTS, EVENT_WAIT_US)) > 0) {
-		if (n > MAX_EVENTS - 20) {
-			for (k = 0; k < 10; k++) {
-				set_status("!!! Events OVERFLOW !!!");
-				Sleep(100);
-				set_status("");
-				Sleep(100);
-			}
-		}
+/* One tick of the event loop: runs every TICK_MS while connected. */
+static wTV g_tv[MAX_EVENTS];
+static void pump_events(void) {
+	int n, k, s;
+
+	flush_drag();
+	if ((n = wGetParsedEventsTimed(g_tv, MAX_EVENTS, EVENT_WAIT_US)) > 0) {
 		/* parse events and update state accordingly */
 		for (k = 0; k < n; k++) {
-			handle_event(&tv[k]);
+			handle_event(&g_tv[k]);
 			/* free wapi storage if needed */
-			if (tv[k].type == S32 && tv[k].d.sdata) free(tv[k].d.sdata);
+			if (g_tv[k].type == S32 && g_tv[k].d.sdata) free(g_tv[k].d.sdata);
 		}
 
-		for (k = 0; k < g_nvis; k++) /* names flagged by events above */
-			if (g_name_dirty[k]) {
-				g_name_dirty[k] = 0;
-				refresh_name(k);
-				refresh_col(k); /* name and colour both follow the link to the source */
+		if (g_dirty_any) { /* names flagged by events above */
+			g_dirty_any = 0;
+			for (s = 0; s < NSRC; s++)
+				if (g_name_dirty[s]) {
+					g_name_dirty[s] = 0;
+					if ((s >= g_base && s < g_base + g_nvis) || s == g_sel) {
+						refresh_name_col(s, 0);
+					} else {
+						g_loaded_at[s] = 0; /* not on screen: re-read when its bank is shown */
+					}
+				}
+		}
+		if (n > MAX_EVENTS - 20) { /* the buffer was full: some events may be lost, read everything again */
+			set_status("Events overflow: resynchronizing.");
+			for (s = 0; s < NSRC; s++) g_loaded_at[s] = 0;
+			g_stat_solo = -1;
+			read_all();
+			{
+				int v;
+				if (wGetTokenIntTimed($CTL_$STAT_SELIDX, &v, RESYNC_WAIT_US) == WSUCCESS) set_sel(sel_index(v));
 			}
+			set_status("Connected.");
+		}
 		update_clrsolo();
 	}
-
-	/* read & update meters */
-	pump_meters();
-
-//	if (GetTickCount() - g_last_sync >= RESYNC_MS) {
-//		read_all();
-//		g_last_sync = GetTickCount();
-//	}
+	flush_meter_paint(); /* repaints held back by METER_PAINT_MS */
 }
 
 /* ---- actions ------------------------------------------------------------ */
 static void toggle_mute(int i) {
-	int muted = g_mute[i]; /* the state we track: the console pushes every change */
-	if (muted != 0 && muted != 1) wGetTokenInt(TOK(i).mute, &muted); /* unknown: ask once */
+	int s = g_base + i;
+	int muted = g_mute[s]; /* the state we track: the console pushes every change */
+	if (muted != 0 && muted != 1) wGetTokenInt(SRC[s].mute, &muted); /* unknown: ask once */
 	if (muted != 0 && muted != 1) {
 		set_status("No answer from console.");
 		return;
 	}
-	wSetTokenInt(TOK(i).mute, muted ? 0 : 1);
-	set_mute(i, muted ? 0 : 1); /* instant feedback; the console
-	 confirms via an event       */
+	wSetTokenInt(SRC[s].mute, muted ? 0 : 1);
+	set_mute(s, muted ? 0 : 1); /* instant feedback; the console confirms via an event */
 }
 
 static void select_strip(int i) {
@@ -870,50 +1057,51 @@ static void select_strip(int i) {
 }
 
 static void toggle_dyn(int i) {
-	int on = (g_dyn_on[i] == 1) ? 0 : 1;
-	if (!HAS_DYN(g_base + i)) return;
-	wSetTokenInt(TOK(i).dyn_on, on);
-	set_dyn_on(i, on);
+	int s = g_base + i;
+	int on = (g_dyn_on[s] == 1) ? 0 : 1;
+	if (!HAS_DYN(s)) return;
+	wSetTokenInt(SRC[s].dyn_on, on);
+	set_dyn_on(s, on);
 }
 
 static void toggle_gate(int i) {
-	int on = (g_gate_on[i] == 1) ? 0 : 1;
-	if (!HAS_GATE(g_base + i)) return;
-	wSetTokenInt(TOK(i).gate_on, on);
-	set_gate_on(i, on);
+	int s = g_base + i;
+	int on = (g_gate_on[s] == 1) ? 0 : 1;
+	if (!HAS_GATE(s)) return;
+	wSetTokenInt(SRC[s].gate_on, on);
+	set_gate_on(s, on);
 }
 
 /* Toggle "link to source". The name shown may change with it, so re-read it. */
 static void toggle_link(int i) {
-	int clink = (g_link[i] == 1) ? 0 : 1;
-	if (!HAS_LINK(g_base + i) || g_link[i] < 0) return;
-	wSetTokenInt(TOK(i).clink, clink);
-	set_link(i, clink);
-	g_name_dirty[i] = 1;
+	int s = g_base + i;
+	int clink = (g_link[s] == 1) ? 0 : 1;
+	if (!HAS_LINK(s) || g_link[s] < 0) return;
+	wSetTokenInt(SRC[s].clink, clink);
+	set_link(s, clink);
+	g_name_dirty[s] = 1;
+	g_dirty_any = 1;
 }
 
-/* Clear every solo: switch off the solo of all 76 sources (not only the strips
+/* Clear every solo: switch off the solo of all sources (not only the strips
  * on screen) that have it on. Stops at the first token that does not answer. */
 static void clear_solo(void) {
-	int s, v, i;
+	int s;
 
 	if (!g_connected) return;
+	/* 'brute force' clear all solos */
 	for (s = 0; s < NSRC; s++) {
-		if (wGetTokenIntTimed(SRC[s].solo, &v, RESYNC_WAIT_US) != WSUCCESS) break;
-		if (v == 1) {
-			wSetTokenInt(SRC[s].solo, 0);
-			i = s - g_base;
-			if (i >= 0 && i < g_nvis) set_solo(i, 0); /* the console confirms via an event */
-		}
+		wSetTokenInt(SRC[s].solo, 0);
+		set_solo(s, 0); /* the console confirms via an event */
 	}
-	g_stat_solo = 0; /* the console's own status corrects this if some solo is left */
 	update_clrsolo();
 }
 
 static void toggle_solo(int i) {
-	int on = (g_solo[i] == 1) ? 0 : 1;
-	wSetTokenInt(TOK(i).solo, on);
-	set_solo(i, on); /* the console confirms via an event */
+	int s = g_base + i;
+	int on = (g_solo[s] == 1) ? 0 : 1;
+	wSetTokenInt(SRC[s].solo, on);
+	set_solo(s, on); /* the console confirms via an event */
 }
 
 /* ---- fader: mouse position <-> dB ---------------------------------------- */
@@ -928,12 +1116,15 @@ static double db_from_t(double t) /* inverse of fader_t() */
 	return 10.0;
 }
 
+/* Immediate write (double-click to 0 dB). */
 static void send_fader(int i, double db) {
 	wSetTokenFloat(TOK(i).fdr, (float)db);
-	set_fdr(i, (float)db);
+	set_fdr(g_base + i, (float)db);
 }
 
-/* Follow the mouse while a fader is being dragged. */
+/* Follow the mouse while a fader is being dragged: the display follows at once,
+ * the value is sent by the next tick (flush_drag), so a fast drag costs one
+ * network write per tick instead of one per mouse event. */
 static void drag_fader(int y) {
 	double t = (double) (Y_FDR_BOT - (y + g_drag_dy)) / (Y_FDR_BOT - Y_FDR_TOP);
 	double db;
@@ -946,9 +1137,10 @@ static void drag_fader(int y) {
 		db = (int) (db * 10.0 + (db >= 0 ? 0.5 : -0.5)) / 10.0; /* 0.1 dB steps */
 		if (db > -0.4 && db < 0.4) db = 0.0;                    /* snap to unity */
 	}
-	if (((float) db > g_drag_sent - EPSIL) && ((float) db < g_drag_sent + EPSIL)) return; /* nothing new to send */
-	g_drag_sent = (float) db;
-	send_fader(g_drag, db);
+	if (((float) db > g_drag_last - EPSIL) && ((float) db < g_drag_last + EPSIL)) return; /* nothing new */
+	g_drag_last = (float) db;
+	g_drag_pend = 1;
+	set_fdr(g_base + g_drag, (float) db);
 }
 
 /* ---- inline name editor -------------------------------------------------- */
@@ -982,11 +1174,11 @@ static void finish_edit(void) {
 	if (g_edit_commit && g_connected && i >= 0 && i < g_nvis) {
 		buf[16] = '\0'; /* WING names: 16 characters max */
 		if (wSetTokenString(TOK(i).name, buf) == WSUCCESS) {
-			/* Read the name back into buf[], so the strip shows what the console scribble holds. */
+			/* Read the $name back into buf[], so the strip shows what the console scribble holds. */
 			buf[0] = '\0';
 			if (wGetTokenStringTimed(TOK(i).dname, buf, RESYNC_WAIT_US) == WSUCCESS) {
 				buf[sizeof buf - 1] = '\0';
-				set_name(i, buf);
+				set_name(g_base + i, buf);
 			}
 		}
 	}
@@ -998,7 +1190,7 @@ static void start_edit(int i) {
 	if (!g_connected) return;
 	g_edit_commit = 1; /* leaving the box also commits */
 	g_edit_strip = i;
-	g_edit = CreateWindowExA(0, "EDIT", g_name[i],
+	g_edit = CreateWindowExA(0, "EDIT", g_name[g_base + i],
 	WS_CHILD | WS_VISIBLE | WS_BORDER | ES_CENTER | ES_AUTOHSCROLL, sx + 4,
 			Y_SCRIB + 22, STRIP_W - 8, 28, g_wnd, NULL, GetModuleHandle(NULL), NULL);
 	SendMessage(g_edit, WM_SETFONT, (WPARAM) g_font, TRUE);
@@ -1057,11 +1249,13 @@ static void click(int x, int y) {
 		toggle_gate(i);
 		break;
 	case Z_FDR: {
-		int cy = g_fdr_ok[i] ? fader_y(fader_t(g_fdr[i])) : 0;
+		int s = g_base + i;
+		int cy = g_fdr_ok[s] ? fader_y(fader_t(g_fdr[s])) : 0;
 		/* grabbing the handle keeps its offset; clicking the track jumps to it */
-		g_drag_dy = (g_fdr_ok[i] && y >= cy - 14 && y <= cy + 14) ? cy - y : 0;
+		g_drag_dy = (g_fdr_ok[s] && y >= cy - 14 && y <= cy + 14) ? cy - y : 0;
 		g_drag = i;
-		g_drag_sent = 1e30f;
+		g_drag_last = 1e30f;
+		g_drag_pend = 0;
 		SetCapture(g_wnd);
 		drag_fader(y);
 		break;
@@ -1084,32 +1278,33 @@ static void dblclick(int x, int y) {
 	else                      click(x, y);      /* fast double-tap on a button */
 }
 
+/* End of a fader drag: the last value always reaches the console. */
+static void end_drag(void) {
+	if (g_drag >= 0) {
+		flush_drag();
+		g_drag = -1;
+		if (GetCapture() == g_wnd) ReleaseCapture();
+	}
+}
+
 /* ---- banks --------------------------------------------------------------- */
 static void set_bank(int b) {
 	g_edit_commit = 0; /* drop a half-typed name */
 	finish_edit();
-	if (g_drag >= 0) {
-		g_drag = -1;
-		ReleaseCapture();
-	}
+	end_drag();
 
 	SendMessage(g_wnd, WM_SETREDRAW, FALSE, 0); /* no intermediate (blank) paint: */
 	g_bank = b;                                  /* the new bank appears once, with its data */
 	g_base = BANKS[b].base;
 	g_nvis = BANKS[b].count;
-	reset_strips(); /* values belong to the old bank */
-
-	/* the console reads come first, while the window still has its old size */
-	if (g_connected) {
-		read_all(); /* also refreshes the selection */
-		start_meters(); /* meters of the new bank */
-//		g_last_sync = GetTickCount(); /* optional redraw-all */
-	}
-	refresh_selname();
-	update_sel_label();
-
+	reset_strips_meters(); /* meter values belong to the old bank; per-source state is kept */
 	apply_layout(); /* window width follows the strip count (still not drawing) */
 	SendMessage(g_wnd, WM_SETREDRAW, TRUE, 0);
+	if (g_connected) {
+		read_all(); /* only sources never read, or too old */
+		if (eval_meters_bits() != WSUCCESS) set_status("Meters error, try reconnecting.");
+	}
+	update_sel_label();
 	/* invalidates the whole window and its children, bank buttons included */
 	RedrawWindow(g_wnd, NULL, NULL, RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW | RDW_ALLCHILDREN);
 }
@@ -1121,6 +1316,7 @@ static void fill_rect(HDC dc, int x, int y, int w, int h, COLORREF c) {
 	ExtTextOutA(dc, 0, 0, ETO_OPAQUE, &r, NULL, 0, NULL);
 }
 
+/* Text with the font selected on the spot (for occasional use). */
 static void text(HDC dc, HFONT f, COLORREF c, int x, int y, int w, int h, UINT flags, const char *s) {
 	RECT r = {x, y, x + w, y + h};
 	HGDIOBJ old = SelectObject(dc, f);
@@ -1130,11 +1326,26 @@ static void text(HDC dc, HFONT f, COLORREF c, int x, int y, int w, int h, UINT f
 	SelectObject(dc, old);
 }
 
-static void button(HDC dc, int x, int y, int w, int h, COLORREF fill, COLORREF txt, const char *s) {
+/* Text with the font already selected and transparent background already set. */
+static void txt(HDC dc, COLORREF c, int x, int y, int w, int h, UINT flags, const char *s) {
+	RECT r = {x, y, x + w, y + h};
+	SetTextColor(dc, c);
+	DrawTextA(dc, s, -1, &r, flags | DT_SINGLELINE | DT_NOPREFIX);
+}
+
+static void button(HDC dc, int x, int y, int w, int h, COLORREF fill, COLORREF txtc, const char *s) {
 	RECT r = {x, y, x + w, y + h};
 	fill_rect(dc, x, y, w, h, fill);
 	DrawEdge(dc, &r, EDGE_RAISED, BF_RECT);
-	text(dc, g_smallbold, txt, x, y, w, h, DT_CENTER | DT_VCENTER, s);
+	text(dc, g_smallbold, txtc, x, y, w, h, DT_CENTER | DT_VCENTER, s);
+}
+
+/* Same, with g_smallbold already selected in dc. */
+static void button_ns(HDC dc, int x, int y, int w, int h, COLORREF fill, COLORREF txtc, const char *s) {
+	RECT r = {x, y, x + w, y + h};
+	fill_rect(dc, x, y, w, h, fill);
+	DrawEdge(dc, &r, EDGE_RAISED, BF_RECT);
+	txt(dc, txtc, x, y, w, h, DT_CENTER | DT_VCENTER, s);
 }
 
 static double fader_t(double db) {
@@ -1151,54 +1362,143 @@ static int fader_y(double t) {
 	return Y_FDR_BOT - (int) (t * (Y_FDR_BOT - Y_FDR_TOP) + 0.5);
 }
 
-/* Level meters: DYN gain-reduction row, six LED rows (L | label | R), GATE row. */
-/* DYN / GATE row: the label is yellow when the processor is ON and grey when it
- * is off (click it to switch it); the red LED lights while the console reports it
- * engaged (gate closed / dynamics acting); the bar shows the gain reduction.
- * avail = 0 draws an empty row (no such processor on this strip). */
-static void gr_row(HDC dc, int x, int y, const char *name, float gr, float full, int eng, int on, int avail) {
-	int w = (int) (gr / full * 35.0f + 0.5f);
-	int lit = on != 0 && (eng || gr > 0.3f); /* nothing lights while the processor is off */
-	if (on == 0) w = 0;
-	if (w > 35) w = 35;
-	if (w < 0) w = 0;
-	if (!avail) {
-		fill_rect(dc, x, y, 26, 14, RGB(26, 27, 30));
-		fill_rect(dc, x + 28, y + 3, 44, 8, RGB(26, 27, 30));
-		return;
+/* ---- cached artwork -------------------------------------------------------- */
+/* Everything in a meter panel and a fader scale that never changes is drawn once
+ * into two off-screen bitmaps (sprites) and copied with BitBlt afterwards; text is
+ * the most expensive GDI operation, and none is left in the per-frame meter drawing.
+ *   g_spr : [0, H_METER)     meter panel: black, 12 unlit LEDs, six level labels
+ *           then 6 rows of GR_H: DYN row (unavailable / off / on), GATE row (same).
+ *   g_sprf: fader track, tick marks and dB labels. */
+static void build_sprites(void) {
+	static const char *lab[6] = {"CLIP", "-6", "-12", "-18", "-30", "-60"};
+	static const WCHAR inf[] = {'-', 0x221E, 0};
+	HDC sdc = GetDC(g_wnd);
+	int k, r, v, y, y0, tx = 30;
+	char buf[32];
+
+	/* meter panel + DYN/GATE rows */
+	g_spr = CreateCompatibleDC(sdc);
+	g_sprbmp = CreateCompatibleBitmap(sdc, MTR_W, SPR_H);
+	SelectObject(g_spr, g_sprbmp);
+	fill_rect(g_spr, 0, 0, MTR_W, H_METER, RGB(0, 0, 0));
+	for (k = 0; k < 6; k++) {
+		y = 18 + k * 10;
+		fill_rect(g_spr, 4, y, 20, 8, RGB(46, 48, 52));
+		fill_rect(g_spr, 54, y, 20, 8, RGB(46, 48, 52));
+		text(g_spr, g_tiny, RGB(200, 200, 200), 24, y - 2, 30, 12, DT_CENTER | DT_VCENTER, lab[k]);
 	}
-	fill_rect(dc, x, y, 26, 14, RGB(34, 35, 39));
-	text(dc, g_tiny, on == 1 ? RGB(240, 200, 0) : RGB(120, 120, 120), x, y, 26, 14,
-			DT_CENTER | DT_VCENTER, name);
-	/* [gain-reduction bar] [square LED], 8 pixels high like the level LEDs, with a
-	 * 1-pixel gap between them; same geometry for DYN and GATE. */
-	fill_rect(dc, x + 28, y + 3, 35, 8, RGB(30, 31, 34));
-	if (w > 0) fill_rect(dc, x + 63 - w, y + 3, w, 8, RGB(235, 40, 40)); /* grows from the right */
-	fill_rect(dc, x + 64, y + 3, 8, 8, lit ? RGB(235, 40, 40) : RGB(60, 30, 32));
+	for (r = 0; r < 2; r++)
+		for (v = 0; v < 3; v++) {
+			y0 = H_METER + (r * 3 + v) * GR_H;
+			fill_rect(g_spr, 0, y0, GR_W, GR_H, RGB(0, 0, 0));
+			if (v == 0) { /* processor not available on this strip: empty row */
+				fill_rect(g_spr, 0, y0, 26, GR_H, RGB(26, 27, 30));
+				fill_rect(g_spr, 28, y0 + 3, 44, 8, RGB(26, 27, 30));
+			} else {
+				fill_rect(g_spr, 0, y0, 26, GR_H, RGB(34, 35, 39));
+				text(g_spr, g_tiny, v == 2 ? RGB(240, 200, 0) : RGB(120, 120, 120), 0, y0, 26, GR_H,
+						DT_CENTER | DT_VCENTER, r == 0 ? "DYN" : "GATE");
+				fill_rect(g_spr, 28, y0 + 3, 35, 8, RGB(30, 31, 34));  /* gain-reduction bar background */
+				fill_rect(g_spr, 64, y0 + 3, 8, 8, RGB(60, 30, 32));   /* unlit LED */
+			}
+		}
+
+	/* fader track, scale and labels: coordinates are strip-relative (sx = 0) */
+	g_sprf = CreateCompatibleDC(sdc);
+	g_sprfbmp = CreateCompatibleBitmap(sdc, FSP_W, FSP_H);
+	SelectObject(g_sprf, g_sprfbmp);
+	SetViewportOrgEx(g_sprf, -FSP_X, -FSP_Y, NULL);
+	fill_rect(g_sprf, FSP_X, FSP_Y, FSP_W, FSP_H, C_BG);
+	fill_rect(g_sprf, tx - 2, Y_FDR_TOP - 6, 4, Y_FDR_BOT - Y_FDR_TOP + 12, RGB(0, 0, 0));
+	for (k = 0; k < (int) (sizeof SCALE_LABELS / sizeof SCALE_LABELS[0]); k++) {
+		y = fader_y(fader_t(SCALE_LABELS[k]));
+		fill_rect(g_sprf, 49, y, 5, 1, RGB(40, 40, 40));
+		snprintf(buf, sizeof buf, "%d", SCALE_LABELS[k]);
+		text(g_sprf, g_small, RGB(30, 30, 30), 55, y - 8, 22, 16, DT_RIGHT | DT_VCENTER, buf);
+	}
+	fill_rect(g_sprf, 49, Y_FDR_BOT, 5, 1, RGB(40, 40, 40));
+	{
+		RECT rr = {55, Y_FDR_BOT - 8, 77, Y_FDR_BOT + 8};
+		HGDIOBJ old = SelectObject(g_sprf, g_small);
+		SetBkMode(g_sprf, TRANSPARENT);
+		SetTextColor(g_sprf, RGB(30, 30, 30));
+		DrawTextW(g_sprf, inf, -1, &rr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+		SelectObject(g_sprf, old);
+	}
+	SetViewportOrgEx(g_sprf, 0, 0, NULL);
+	ReleaseDC(g_wnd, sdc);
+}
+
+static void free_sprites(void) {
+	if (g_spr) DeleteDC(g_spr);
+	if (g_sprf) DeleteDC(g_sprf);
+	if (g_sprbmp) DeleteObject(g_sprbmp);
+	if (g_sprfbmp) DeleteObject(g_sprfbmp);
+	g_spr = g_sprf = NULL;
+	g_sprbmp = g_sprfbmp = NULL;
+}
+
+/* Persistent back buffer, as large as the client area: recreated only when the
+ * window size changes (bank change), not on every WM_PAINT. */
+static void ensure_backbuffer(void) {
+	RECT cr;
+	HDC sdc;
+	HBITMAP nb, ob;
+	int w, h;
+
+	GetClientRect(g_wnd, &cr);
+	w = cr.right - cr.left;
+	h = cr.bottom - cr.top;
+	if (g_mem && w == g_mem_w && h == g_mem_h) return;
+	if (w < 1) w = 1;
+	if (h < 1) h = 1;
+	sdc = GetDC(g_wnd);
+	if (!g_mem) g_mem = CreateCompatibleDC(sdc);
+	nb = CreateCompatibleBitmap(sdc, w, h);
+	ob = (HBITMAP) SelectObject(g_mem, nb);
+	if (g_membmp) DeleteObject(ob); /* ob is our previous bitmap (not the DC's stock one) */
+	g_membmp = nb;
+	g_mem_w = w;
+	g_mem_h = h;
+	ReleaseDC(g_wnd, sdc);
+}
+
+/* DYN / GATE row dynamic part: the label colour and the empty bar and LED come from
+ * the sprite; the red LED lights while the console reports the processor engaged (gate
+ * closed / dynamics acting), the bar shows the gain reduction (grows from the right).
+ * Nothing lights while the processor is off. */
+static void gr_dyn(HDC dc, int x, int y, float gr, float full, int eng, int on) {
+	int w = (on == 0) ? 0 : gr_px(gr, full);
+	int lit = on != 0 && (eng || gr > 0.3f);
+	if (w > 0) fill_rect(dc, x + 63 - w, y + 3, w, 8, RGB(235, 40, 40));
+	if (lit) fill_rect(dc, x + 64, y + 3, 8, 8, RGB(235, 40, 40));
 }
 
 static void draw_meter(HDC dc, int i, int x) {
-	static const char *lab[6] = {"CLIP", "-6", "-12", "-18", "-30", "-60"};
 	static const float thr[6] = {-1.0f, -6.0f, -12.0f, -18.0f, -30.0f, -60.0f};
 	static const COLORREF lit[6] = {RGB(255, 40, 40), RGB(240, 220, 0), RGB(
 			240, 220, 0), RGB(240, 220, 0), RGB(40, 210, 60), RGB(40, 210, 60)};
-	int k;
+	int s = g_base + i, k, v;
 	DWORD now = GetTickCount();
 
-	fill_rect(dc, x - 2, Y_METER, W_BTN + 4, H_METER, RGB(0, 0, 0));
-	gr_row(dc, x, Y_METER + 2, "DYN", g_dyn_gr[i], 18.0f, g_dyn_eng[i], g_dyn_on[i], HAS_DYN(g_base + i));
+	BitBlt(dc, x - 2, Y_METER, MTR_W, H_METER, g_spr, 0, 0, SRCCOPY);
+	v = !HAS_DYN(s) ? 0 : (g_dyn_on[s] == 1 ? 2 : 1);
+	BitBlt(dc, x, Y_METER + 2, GR_W, GR_H, g_spr, 0, H_METER + v * GR_H, SRCCOPY);
+	if (HAS_DYN(s)) gr_dyn(dc, x, Y_METER + 2, g_dyn_gr[i], 18.0f, g_dyn_eng[i], g_dyn_on[s]);
+	v = !HAS_GATE(s) ? 0 : (g_gate_on[s] == 1 ? 2 : 1);
+	BitBlt(dc, x, Y_METER + 80, GR_W, GR_H, g_spr, 0, H_METER + (3 + v) * GR_H, SRCCOPY);
+	if (HAS_GATE(s)) gr_dyn(dc, x, Y_METER + 80, g_gate_gr[i], 20.0f, g_gate_eng[i], g_gate_on[s]);
+
 	for (k = 0; k < 6; k++) {
 		int y = Y_METER + 18 + k * 10;
 		int on0 = g_lvl[i][0] >= thr[k], on1 = g_lvl[i][1] >= thr[k];
 		if (k == 0) {/* CLIP: held for CLIP_HOLD_MS */
-			on0 = on0 || (int) (g_clip_until[i][0] - now) > 0;
-			on1 = on1 || (int) (g_clip_until[i][1] - now) > 0;
+			on0 = on0 || clip_active(g_clip_until[i][0], now);
+			on1 = on1 || clip_active(g_clip_until[i][1], now);
 		}
-		fill_rect(dc, x + 2, y, 20, 8, on0 ? lit[k] : RGB(46, 48, 52));
-		fill_rect(dc, x + 52, y, 20, 8, on1 ? lit[k] : RGB(46, 48, 52));
-		text(dc, g_tiny, RGB(200, 200, 200), x + 22, y - 2, 30, 12, DT_CENTER | DT_VCENTER, lab[k]);
+		if (on0) fill_rect(dc, x + 2, y, 20, 8, lit[k]);   /* unlit LEDs are already in the sprite */
+		if (on1) fill_rect(dc, x + 52, y, 20, 8, lit[k]);
 	}
-	gr_row(dc, x, Y_METER + 80, "GATE", g_gate_gr[i], 20.0f, g_gate_eng[i], g_gate_on[i], HAS_GATE(g_base + i));
 }
 
 /* Small lock: closed = linked to the source, open = custom (not linked). */
@@ -1210,81 +1510,90 @@ static void draw_lock(HDC dc, int x, int y, int linked, COLORREF c) {
 	else        fill_rect(dc, x + 6, y, 2, 2, c);        /* open: right post is lifted */
 }
 
-static void draw_strip(HDC dc, int i) {
-	int sx = strip_x(i), bx = sx + X_BTN, tx = sx + 30, k, y;
-	int sel = (g_sel == g_base + i);
-	COLORREF sc = (g_led[i] != 0 && g_col[i] >= 1 && g_col[i] <= NCOLORS) ? WCOL[g_col[i]] : WCOL[0]; /* light off: dark grey */
-	COLORREF mc = g_mute[i] == 1 ? C_MUTED : g_mute[i] == 0 ? C_LIVE : C_UNKNOWN;
+static int zone_dirty(const RECT *dirty, int i, int zone) {
+	RECT z, x;
+	zone_rect(i, zone, &z);
+	return IntersectRect(&x, dirty, &z);
+}
+
+/* Draw strip i, limited to the zones that intersect the dirty rectangle. The
+ * font is selected once per run of text, not once per string. */
+static void draw_strip(HDC dc, int i, const RECT *dirty) {
+	int s = g_base + i;
+	int sx = strip_x(i), bx = sx + X_BTN, tx = sx + 30, y;
+	int sel = (g_sel == s);
+	COLORREF sc = (g_led[s] != 0 && g_col[s] >= 1 && g_col[s] <= NCOLORS) ? WCOL[g_col[s]] : WCOL[0]; /* light off: dark grey */
+	COLORREF mc = g_mute[s] == 1 ? C_MUTED : g_mute[s] == 0 ? C_LIVE : C_UNKNOWN;
 	char buf[32];
 	/* dark text on light colours, white text on dark ones */
 	COLORREF tc = (299 * GetRValue(sc) + 587 * GetGValue(sc) + 114 * GetBValue(sc)) / 1000 > 150 ?
 			RGB(20, 20, 20) : RGB(255, 255, 255);
+	HGDIOBJ oldfont = SelectObject(dc, g_bold);
+
+	SetBkMode(dc, TRANSPARENT);
 
 	/* scribble strip (white outline when this is the selected source) */
-	fill_rect(dc, sx + 1, Y_SCRIB - 3, STRIP_W - 2, H_SCRIB + 6, sel ? RGB(255, 255, 255) : C_BG);
-	fill_rect(dc, sx + 4, Y_SCRIB, STRIP_W - 8, H_SCRIB, sc);
-	src_label(g_base + i, buf, sizeof buf);
-	text(dc, g_bold, tc, sx + 9, Y_SCRIB + 3, STRIP_W - 18, 20, DT_LEFT, buf);
-	text(dc, g_font, tc, sx + 6, Y_SCRIB + 24, STRIP_W - 12, 32,
-	DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS, g_name[i]);
-
-	if (HAS_LINK(g_base + i) && g_link[i] >= 0) draw_lock(dc, sx + LOCK_X, Y_SCRIB + 4, g_link[i] != 0, tc);
+	if (zone_dirty(dirty, i, ZV_SCRIB)) {
+		fill_rect(dc, sx + 1, Y_SCRIB - 3, STRIP_W - 2, H_SCRIB + 6, sel ? RGB(255, 255, 255) : C_BG);
+		fill_rect(dc, sx + 4, Y_SCRIB, STRIP_W - 8, H_SCRIB, sc);
+		src_label(s, buf, sizeof buf);
+		SelectObject(dc, g_bold);
+		txt(dc, tc, sx + 9, Y_SCRIB + 3, STRIP_W - 18, 20, DT_LEFT, buf);
+		SelectObject(dc, g_font);
+		txt(dc, tc, sx + 6, Y_SCRIB + 24, STRIP_W - 12, 32, DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS, g_name[s]);
+		if (HAS_LINK(s) && g_link[s] >= 0) draw_lock(dc, sx + LOCK_X, Y_SCRIB + 4, g_link[s] != 0, tc);
+	}
 
 	/* SELECT / SOLO / MUTE */
-	if (g_base + i >= 76) /* a DCA cannot be selected: grayed out */
-		button(dc, bx, Y_SEL, W_BTN, H_SEL, RGB(150, 150, 152), RGB(110, 110, 112), "SELECT");
-	else
-		button(dc, bx, Y_SEL, W_BTN, H_SEL, sel ? C_SELECT : C_DARK, sel ? RGB(0, 0, 0) : RGB(255, 255, 255), "SELECT");
-	button(dc, bx, Y_SOLO, W_BTN, H_SOLO, g_solo[i] == 1 ? C_SOLO : C_DARK, g_solo[i] == 1 ? RGB(0, 0, 0) : RGB(255, 255, 255), "SOLO");
-	draw_meter(dc, i, bx);
-	button(dc, bx, Y_MUTE, W_BTN, H_MUTE, mc, RGB(255, 255, 255), "MUTE");
-
-	/* fader track and dB scale */
-	fill_rect(dc, tx - 2, Y_FDR_TOP - 6, 4, Y_FDR_BOT - Y_FDR_TOP + 12, RGB(0, 0, 0));
-	for (k = 0; k < (int) (sizeof SCALE_LABELS / sizeof SCALE_LABELS[0]); k++) {
-		y = fader_y(fader_t(SCALE_LABELS[k]));
-		fill_rect(dc, sx + 49, y, 5, 1, RGB(40, 40, 40));
-		snprintf(buf, sizeof buf, "%d", SCALE_LABELS[k]);
-		text(dc, g_small, RGB(30, 30, 30), sx + 55, y - 8, 22, 16, DT_RIGHT | DT_VCENTER, buf);
-	}
-	fill_rect(dc, sx + 49, Y_FDR_BOT, 5, 1, RGB(40, 40, 40));
-	{
-		static const WCHAR inf[] = {'-', 0x221E, 0};
-		RECT r = {sx + 55, Y_FDR_BOT - 8, sx + 77, Y_FDR_BOT + 8};
-		HGDIOBJ old = SelectObject(dc, g_small);
-		SetBkMode(dc, TRANSPARENT);
-		SetTextColor(dc, RGB(30, 30, 30));
-		DrawTextW(dc, inf, -1, &r, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-		SelectObject(dc, old);
+	if (zone_dirty(dirty, i, ZV_SEL) || zone_dirty(dirty, i, ZV_SOLO) || zone_dirty(dirty, i, ZV_MUTE)) {
+		SelectObject(dc, g_smallbold);
+		if (zone_dirty(dirty, i, ZV_SEL)) {
+			if (s >= 76) /* a DCA cannot be selected: grayed out */
+				button_ns(dc, bx, Y_SEL, W_BTN, H_SEL, RGB(150, 150, 152), RGB(110, 110, 112), "SELECT");
+			else
+				button_ns(dc, bx, Y_SEL, W_BTN, H_SEL, sel ? C_SELECT : C_DARK, sel ? RGB(0, 0, 0) : RGB(255, 255, 255), "SELECT");
+		}
+		if (zone_dirty(dirty, i, ZV_SOLO))
+			button_ns(dc, bx, Y_SOLO, W_BTN, H_SOLO, g_solo[s] == 1 ? C_SOLO : C_DARK, g_solo[s] == 1 ? RGB(0, 0, 0) : RGB(255, 255, 255), "SOLO");
+		if (zone_dirty(dirty, i, ZV_MUTE))
+			button_ns(dc, bx, Y_MUTE, W_BTN, H_MUTE, mc, RGB(255, 255, 255), "MUTE");
 	}
 
-	/* fader handle at the current position */
-	if (g_fdr_ok[i]) {
-		RECT hr;
-		y = fader_y(fader_t(g_fdr[i]));
-		hr.left = tx - 17;
-		hr.right = tx + 17;
-		hr.top = y - 14;
-		hr.bottom = y + 14;
-		fill_rect(dc, hr.left, hr.top, 34, 28, RGB(58, 58, 62));
-		DrawEdge(dc, &hr, EDGE_RAISED, BF_RECT);
-		fill_rect(dc, hr.left + 4, y - 1, 26, 2, RGB(255, 255, 255));
-	}
+	if (zone_dirty(dirty, i, ZV_METER)) draw_meter(dc, i, bx);
 
-	/* numeric readout */
-	fill_rect(dc, sx + 10, Y_FDR_READ, STRIP_W - 20, H_FDR_READ, RGB(30, 30, 32));
-	if (!g_fdr_ok[i])          snprintf(buf, sizeof buf, "--");
-	else if (g_fdr[i] <= -90)  snprintf(buf, sizeof buf, "-oo");
-	else                       snprintf(buf, sizeof buf, "%.1f dB", g_fdr[i]);
-	text(dc, g_font, RGB(255, 255, 255), sx + 10, Y_FDR_READ, STRIP_W - 20, H_FDR_READ, DT_CENTER | DT_VCENTER, buf);
+	/* fader track and dB scale (cached), handle and numeric readout */
+	if (zone_dirty(dirty, i, ZV_FDR)) {
+		BitBlt(dc, sx + FSP_X, FSP_Y, FSP_W, FSP_H, g_sprf, 0, 0, SRCCOPY);
+		if (g_fdr_ok[s]) {
+			RECT hr;
+			y = fader_y(fader_t(g_fdr[s]));
+			hr.left = tx - 17;
+			hr.right = tx + 17;
+			hr.top = y - 14;
+			hr.bottom = y + 14;
+			fill_rect(dc, hr.left, hr.top, 34, 28, RGB(58, 58, 62));
+			DrawEdge(dc, &hr, EDGE_RAISED, BF_RECT);
+			fill_rect(dc, hr.left + 4, y - 1, 26, 2, RGB(255, 255, 255));
+		}
+		fill_rect(dc, sx + 10, Y_FDR_READ, STRIP_W - 20, H_FDR_READ, RGB(30, 30, 32));
+		if (!g_fdr_ok[s])          snprintf(buf, sizeof buf, "--");
+		else if (g_fdr[s] <= -90)  snprintf(buf, sizeof buf, "-oo");
+		else                       snprintf(buf, sizeof buf, "%.1f dB", g_fdr[s]);
+		SelectObject(dc, g_font);
+		txt(dc, RGB(255, 255, 255), sx + 10, Y_FDR_READ, STRIP_W - 20, H_FDR_READ, DT_CENTER | DT_VCENTER, buf);
+	}
+	SelectObject(dc, oldfont);
+}
+
+static int rect_hits(const RECT *a, int x, int y, int w, int h) {
+	return a->left < x + w && a->right > x && a->top < y + h && a->bottom > y;
 }
 
 static void paint(HWND hwnd) {
 	PAINTSTRUCT ps;
-	HDC dc, mem;
-	HBITMAP bmp, oldbmp;
+	HDC dc;
 	RECT pr;
-	int i, w, h, meters_only;
+	int i, w, h;
 
 	dc = BeginPaint(hwnd, &ps);
 	pr = ps.rcPaint;
@@ -1295,41 +1604,35 @@ static void paint(HWND hwnd) {
 		return;
 	}
 
-	mem = CreateCompatibleDC(dc);
-	bmp = CreateCompatibleBitmap(dc, w, h); /* only the area being repainted */
-	oldbmp = (HBITMAP) SelectObject(mem, bmp);
-	SetViewportOrgEx(mem, -pr.left, -pr.top, NULL);
+	ensure_backbuffer();
+	SelectClipRgn(g_mem, NULL);
+	IntersectClipRect(g_mem, pr.left, pr.top, pr.right, pr.bottom); /* draw only the dirty area */
 
-	/* Meter updates (most repaints) only touch the meter band of each strip. */
-	meters_only = (pr.top >= Y_METER && pr.bottom <= Y_METER + H_METER);
-
-	fill_rect(mem, pr.left, pr.top, w, h, C_BG);
+	fill_rect(g_mem, pr.left, pr.top, w, h, C_BG);
 	/* vertical line between the bank buttons and the first group of strips */
-	fill_rect(mem, (X_MARGIN + BANK_W + STRIP_X0 + 4) / 2 - 1, STRIP_TOP, 2,
-	STRIP_BOT - STRIP_TOP, RGB(120, 118, 112));
-	for (i = 1; i * GROUP < g_nvis; i++) /* group dividers */
-		fill_rect(mem, strip_x(i * GROUP) - GROUP_GAP / 2 - 1, STRIP_TOP, 2,
+	if (rect_hits(&pr, (X_MARGIN + BANK_W + STRIP_X0 + 4) / 2 - 1, STRIP_TOP, 2, STRIP_BOT - STRIP_TOP))
+		fill_rect(g_mem, (X_MARGIN + BANK_W + STRIP_X0 + 4) / 2 - 1, STRIP_TOP, 2,
 		STRIP_BOT - STRIP_TOP, RGB(120, 118, 112));
+	for (i = 1; i * GROUP < g_nvis; i++) { /* group dividers */
+		int dx = strip_x(i * GROUP) - GROUP_GAP / 2 - 1;
+		if (rect_hits(&pr, dx, STRIP_TOP, 2, STRIP_BOT - STRIP_TOP))
+			fill_rect(g_mem, dx, STRIP_TOP, 2, STRIP_BOT - STRIP_TOP, RGB(120, 118, 112));
+	}
 	for (i = 0; i < g_nvis; i++) {
 		int sx = strip_x(i);
 		if (sx + STRIP_W < pr.left || sx > pr.right)
 			continue; /* not in the dirty area */
-		if (meters_only) draw_meter(mem, i, sx + X_BTN);
-		else             draw_strip(mem, i);
+		draw_strip(g_mem, i, &pr);
 	}
 
-	BitBlt(dc, pr.left, pr.top, w, h, mem, pr.left, pr.top, SRCCOPY);
-
-	SetViewportOrgEx(mem, 0, 0, NULL);
-	SelectObject(mem, oldbmp);
-	DeleteObject(bmp);
-	DeleteDC(mem);
+	BitBlt(dc, pr.left, pr.top, w, h, g_mem, pr.left, pr.top, SRCCOPY);
+	SelectClipRgn(g_mem, NULL);
 	EndPaint(hwnd, &ps);
 }
 
 /* ---- window ------------------------------------------------------------- */
-static HWND make(const char *cls, const char *txt, DWORD style, int x, int y, int w, int h, HWND parent, int id) {
-	HWND c = CreateWindowExA(0, cls, txt, WS_CHILD | WS_VISIBLE | style, x, y,
+static HWND make(const char *cls, const char *txtc, DWORD style, int x, int y, int w, int h, HWND parent, int id) {
+	HWND c = CreateWindowExA(0, cls, txtc, WS_CHILD | WS_VISIBLE | style, x, y,
 			w, h, parent, (HMENU) (INT_PTR) id, GetModuleHandle(NULL), NULL);
 	SendMessage(c, WM_SETFONT, (WPARAM) g_font, TRUE);
 	return c;
@@ -1352,6 +1655,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		g_smallbold = mkfont(13, FW_BOLD);
 		g_tiny = mkfont(10, FW_BOLD);
 		reset_data();
+		build_sprites(); /* needs the fonts */
 
 		make("STATIC", "IP", 0, X_MARGIN, 16, 20, 24, hwnd, 0);
 		g_ip = make("EDIT", "", WS_BORDER | ES_AUTOHSCROLL,
@@ -1390,6 +1694,10 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		paint(hwnd);
 		return 0;
 
+	case WM_METERS: /* the meter thread has a frame ready */
+		meter_pump();
+		return 0;
+
 	case WM_LBUTTONDOWN:
 		click((short) LOWORD(lp), (short) HIWORD(lp));
 		return 0;
@@ -1404,10 +1712,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 	case WM_LBUTTONUP:
 	case WM_CAPTURECHANGED:
-		if (g_drag >= 0) {
-			g_drag = -1;
-			if (GetCapture() == hwnd) ReleaseCapture();
-		}
+		end_drag();
 		return 0;
 
 	case WM_APP: /* name editor lost focus */
@@ -1432,9 +1737,9 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 			return TRUE;
 		}
 		if (di->CtlID >= ID_BANK0 && di->CtlID < ID_BANK0 + (UINT) NBANK) {
-			int k = (int) (di->CtlID - ID_BANK0), on = (k == g_bank);
+			int kk = (int) (di->CtlID - ID_BANK0), on = (kk == g_bank);
 			button(di->hDC, 0, 0, di->rcItem.right, di->rcItem.bottom,
-					on ? C_SOLO : C_DARK, on ? RGB(0, 0, 0) : RGB(255, 255, 255), BANKS[k].label);
+					on ? C_SOLO : C_DARK, on ? RGB(0, 0, 0) : RGB(255, 255, 255), BANKS[kk].label);
 			return TRUE;
 		}
 		break;
@@ -1452,13 +1757,16 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 			set_bank(LOWORD(wp) - ID_BANK0);
 		return 0;
 
-	case WM_TIMER:
-		if (wp == ID_TIMER && g_connected) pump_events();
-		return 0;
-
 	case WM_DESTROY:
+		stop_meter_thread(); /* before wClose(): the thread uses the session */
 		if (g_connected)
 			wClose();
+		g_connected = 0;
+		free_sprites();
+		if (g_mem) DeleteDC(g_mem);
+		if (g_membmp) DeleteObject(g_membmp);
+		g_mem = NULL;
+		g_membmp = NULL;
 		DeleteObject(g_font);
 		DeleteObject(g_bold);
 		DeleteObject(g_small);
@@ -1466,6 +1774,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		DeleteObject(g_tiny);
 		DeleteObject(g_bg);
 		PostQuitMessage(0);
+		Mainloop = 0;
 		return 0;
 
 	default:
@@ -1475,16 +1784,23 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
-	init_sources();
 	WNDCLASSA wc = {0};
 	DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-	int client_w = client_width(12);
-	int client_h = Y_STATUS + H_STATUS + BOTTOM_PAD;
-	RECT rc = {0, 0, client_w, client_h};
+	int client_w, client_h;
+	RECT rc;
 	HWND hwnd;
 	MSG m;
+	DWORD last_tick = 0;
 	(void) prev;
 	(void) cmd;
+
+	init_sources();
+	client_w = client_width(12);
+	client_h = Y_STATUS + H_STATUS + BOTTOM_PAD;
+	rc.left = rc.top = 0;
+	rc.right = client_w;
+	rc.bottom = client_h;
+	memset(&m, 0, sizeof m);
 
 	AdjustWindowRect(&rc, style, FALSE);
 
@@ -1504,9 +1820,29 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
 	UpdateWindow(hwnd);
 	PostMessage(hwnd, WM_STARTUP, 0, 0);
 
-	while (GetMessage(&m, NULL, 0, 0) > 0) {
-		TranslateMessage(&m);
-		DispatchMessage(&m);
+	while (Mainloop) {
+		/* Sleep until a message arrives (mouse, paint, meter frame...) or, while
+		 * connected, until the next event tick. Disconnected: no timeout at all,
+		 * the process uses no CPU until the user does something. */
+		MsgWaitForMultipleObjectsEx(0, NULL, g_connected ? TICK_MS : INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+		while (PeekMessage(&m, NULL, 0, 0, PM_REMOVE)) {
+			if (m.message == WM_QUIT) {
+				Mainloop = 0;
+				break;
+			}
+			TranslateMessage(&m);
+			DispatchMessage(&m);
+		}
+		if (!Mainloop) break;
+
+		/* application is kept subscribing to WING; run the event tick (not more than ~2 per TICK_MS) */
+		if (g_connected) {
+			DWORD now = GetTickCount();
+			if (now - last_tick >= TICK_MS / 2) {
+				last_tick = now;
+				pump_events();
+			}
+		}
 	}
 	return (int) m.wParam;
 }
