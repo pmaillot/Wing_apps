@@ -17,7 +17,8 @@ gcc -O3 -Wall -I<wapi include dir> -o <file>.exe <file>.c -L<wapi lib dir> -lwap
 A WING panel interface you can use as a remote surface or control tool for your mixing needs; It provides the standard WING strips in a computer window,  interfacing with a real console over the network (automatically finding the console), and providing pre/post fader meter/dyn/gate feedback as well as Select/Solo/Mute/Fader controls in both directions.
 WING banks can be selected, adjusting the application window size to minimize screen space use. DCA and FX controls are not part of the app at this time.
 Built on the C `wapi` library, and optimized barely hitting the 0.3% CPU mark, all meters moving.
-A compiled version (Windows-x64) can be found at https://sites.google.com/site/patrickmaillot/wing#h.bk04d0p5nnhn.
+
+A **compiled version (Windows-x64)** can be found at https://sites.google.com/site/patrickmaillot/wing#h.bk04d0p5nnhn.
 
 ### Build (MinGW-w64)
 
@@ -30,7 +31,7 @@ gcc -O3 -Wall -o wpanel.exe wpanel.c -L../wapi -lwapi -lws2_32 -lgdi32 -mwindows
 ### Use
 
 - **Finding the console:** leave the address box empty and press **Connect** (or **Find**; the app also does this at start-up). The app calls `wOpen("")`, which searches the local network, connects to the first WING that answers and returns its IP address, which is then shown in the box. You can also type an address yourself.
-- **Banks:** the vertical buttons at the left choose what the strips show; the window width follows the number of strips: CH 1-12, CH 13-24, CH 25-36, CH 37-40, AUX 1-8, BUS 1-8, BUS 9-16, MAIN 1-4 or MTX 1-8. All have the same controls (select, solo, mute, fader, name, meters).
+- **Banks:** the vertical buttons at the left choose what the strips show; the window width follows the number of strips: CH by groups of 12 or 16, AUX 1-8, BUS by groups of 8 or 16, MAIN 1-4, MTX 1-8, and DCA 1-16. All have the same controls (select, solo, mute, fader, name, meters).
 - **SELECT**: selects that source on the console. The source currently selected on the console is highlighted and named in the top bar, even if it is in another bank.
 - **SOLO** / **MUTE**: click to toggle (MUTE turns red when muted).
 - **Fader**: drag the handle, or click the track to jump there; double-click for 0 dB.
