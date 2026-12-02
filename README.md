@@ -90,16 +90,13 @@ gcc -O3 -Wall -o wsends.exe wsends.c -L../wapi -lwapi -lws2_32 -lgdi32 -mwindows
 
 **Launching** wsends can be done directly or through a command line with optional arguments:
  ```
-		"Usage: wsends [-i <ip address>] [-p <sources>] [-o <output>] [-l <0/1>] [-h]\n\n"
-		"  -i  IP address of the WING (default: search the network)\n"
-		"  -s  sources shown at launch (default: ch1-12):\n"
-		"        ch1-8  ch9-16  ch17-24  ch25-32  ch33-40\n"
-		"        ch1-12  ch13-24  ch25-36  ch37-40\n"
-		"        ch1-16  ch17-32  aux1-8\n"
-		"        bus1-8  bus9-16  bus1-16  main1-4\n"
-		"  -o  output at launch (default: bus1):\n"
-		"        bus1..bus16  mtx1..mtx8  main1..main4\n"
-		"  -l  0/1: output user choice unlocked/locked";
+		Usage: wsends [-i <ip address>] [-p <sources>] [-o <output>] [-l <0/1>] [-h]
+		   -i  IP address of the WING (default: search the network)
+		   -s  sources shown at launch (default: ch1-12): ch1-8, ch9-16, ch17-24,
+               ch25-32, ch33-40, ch1-12, ch13-24, ch25-36, ch37-40, ch1-16, ch17-32,
+               aux1-8, bus1-8, bus9-16, bus1-16, main1-4
+		   -o  output at launch (default: bus1): bus1..bus16, mtx1..mtx8, main1..main4
+		   -l  0/1: output user choice unlocked/locked
 ```
 
 - **Finding the console:** leave the address box empty and press **Connect** (or **Find**; the app also does this at start-up). The app calls `wOpen("")`, which searches the local network, connects to the first WING that answers and returns its IP address, which is then shown in the box. You can also type an address yourself.
@@ -115,9 +112,9 @@ gcc -O3 -Wall -o wsends.exe wsends.c -L../wapi -lwapi -lws2_32 -lgdi32 -mwindows
 When the output is a bus, that bus is left out of the bank (a bus cannot send to itself).
 
 What can feed what on the WING:
- *   output BUS n  : CH, AUX (with pan), other BUS
- *   output MTX n  : BUS, MAIN
- *   output MAIN n : CH, AUX, BUS
+ - output BUS n  : CH, AUX (with pan), other BUS
+ - output MTX n  : BUS, MAIN
+ - output MAIN n : CH, AUX, BUS
 
 **2-way:** Almost everything is two-way: changes made on the WING show up here and vice versa. Meters for the output channel are WING-> wsends only.
 
