@@ -30,6 +30,15 @@ gcc -O3 -Wall -o wpanel.exe wpanel.c -L../wapi -lwapi -lws2_32 -lgdi32 -mwindows
 
 ### Use
 
+**Launching** wpanel can be done directly or through a command line with optional arguments:
+ ```
+Usage: wpanel [-i <ip address>] [-p <panel>] [-h]
+ *   -i  address of the WING to connect to (default: search the network)
+ *   -p  strips shown at launch: ch1-12 ch13-24 ch25-36 ch37-40 ch1-16 ch17-32 ch33-40
+ *       aux1-8 bus1-8 bus9-16 bus1-16 main1-4 mtx1-8 dca1-16   (default: ch1-12)
+```
+
+
 - **Finding the console:** leave the address box empty and press **Connect** (or **Find**; the app also does this at start-up). The app calls `wOpen("")`, which searches the local network, connects to the first WING that answers and returns its IP address, which is then shown in the box. You can also type an address yourself.
 - **Banks:** the vertical buttons at the left choose what the strips show; the window width follows the number of strips: CH by groups of 12 or 16, AUX 1-8, BUS by groups of 8 or 16, MAIN 1-4, MTX 1-8, and DCA 1-16. All have the same controls (select, solo, mute, fader, name, meters).
 - **SELECT**: selects that source on the console. The source currently selected on the console is highlighted and named in the top bar, even if it is in another bank.
