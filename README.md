@@ -68,6 +68,7 @@ This app has been co-written with the help of ClaudeAI, as an exercise to show A
 I had to help Claude with fully understanding how to address metering, especially as it was originally using an older (and no longer accurate) version of the Wing Remote Protocols document.
 
 --------------------------------------------------------------------------------------
+--------------------------------------------------------------------------------------
 
 
 ## wsends v 0.1.0 - (c) 2026 - Patrick-Gilles Maillot
@@ -126,6 +127,5 @@ What can feed what on the WING:
 ### Colors
 The scribble-strip colors use the console' scribble LED state and 18 color indices (RGB values sampled from the color table in the WING Remote Protocols document, p. 249).
 
-This app has been co-written with the help of ClaudeAI, as an exercise to show AI is fully capable of grasping the Wing Remote Protocols document, and effectively extract methods and API protocol for using wapi, creating a working application without having to own/use a compiler on your PC. The app development took several days of adjusting and tweaking, ensuring Claude had a correct understanding of what I wanted to achieve. Claude's approach to WIN32 (GUI portions of the application, time/event loop management) is different from what I would have coded, but is quite effective and so much faster than me coding it! I nevertheless spent some time optimizing the whole thing :-)
 
 --------------------------------------------------------------------------------------
