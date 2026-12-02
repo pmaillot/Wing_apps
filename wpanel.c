@@ -60,6 +60,12 @@
  *          - state kept for all 92 sources, so changing bank needs (almost) no network reads
  *          - overflow handling no longer blocks the GUI; it triggers a resync instead
  *          - fixes: stale CLIP LED state after bank change, tick count wrap in CLIP hold
+ * v 0.1.7: Command-line options: -i <ip address>, -p <panel> (see parse_args)
+ *
+ * Usage: wpanel [-i <ip address>] [-p <panel>] [-h]
+ *   -i  address of the WING to connect to (default: search the network)
+ *   -p  strips shown at launch: ch1-12 ch13-24 ch25-36 ch37-40 ch1-16 ch17-32 ch33-40
+ *       aux1-8 bus1-8 bus9-16 bus1-16 main1-4 mtx1-8 dca1-16   (default: ch1-12)
  */
 #include <windows.h>
 #include <stdio.h>
@@ -234,7 +240,7 @@ static const Bank BANKS[] = {
 #define NSTRIP (4 * GROUP) /* max number of strips shown at once (4 groups of 4) */
 
 /* ---- layout (pixels) ----------------------------------------------------- */
-#define WPANEL_VERSION "0.1.6"
+#define WPANEL_VERSION "0.1.7"
 #define WPANEL_TITLE   "wpanel - (c) 2026 - Patrick-Gilles Maillot - v " WPANEL_VERSION
 
 #define STRIP_W      90
@@ -799,6 +805,11 @@ static inline int gr_px(float gr, float full) {
 	return w > 35 ? 35 : w < 0 ? 0 : w;
 }
 
+/* Is a gain-reduction value high enough to count as "acting"? */
+static inline int gr_lit(float gr) {
+	return gr > 0.3f;
+}
+
 /* CLIP hold: 0 means "never set" (also safe when the tick count wraps). */
 static inline int clip_active(DWORD until, DWORD now) {
 	return until != 0 && (int) (until - now) > 0;
@@ -854,8 +865,8 @@ static void parse_meters(const unsigned char *buf, int len) {
 		nd = dg < 100.0f ? dg : 0.0f;
 		ge = gate && be16(d + 12) == 1;
 		de = dyn && be16(d + 18) == 1;
-		if (gr_px(ng, 20.0f) != gr_px(g_gate_gr[i], 20.0f) || (ng > 0.3f) != (g_gate_gr[i] > 0.3f) || ge != g_gate_eng[i]
-				|| gr_px(nd, 18.0f) != gr_px(g_dyn_gr[i], 18.0f) || (nd > 0.3f) != (g_dyn_gr[i] > 0.3f) || de != g_dyn_eng[i])
+		if (gr_px(ng, 20.0f) != gr_px(g_gate_gr[i], 20.0f) || gr_lit(ng) != gr_lit(g_gate_gr[i]) || ge != g_gate_eng[i]
+				|| gr_px(nd, 18.0f) != gr_px(g_dyn_gr[i], 18.0f) || gr_lit(nd) != gr_lit(g_dyn_gr[i]) || de != g_dyn_eng[i])
 			changed = 1;
 		g_gate_gr[i] = ng;
 		g_dyn_gr[i] = nd;
@@ -1469,7 +1480,7 @@ static void ensure_backbuffer(void) {
  * Nothing lights while the processor is off. */
 static void gr_dyn(HDC dc, int x, int y, float gr, float full, int eng, int on) {
 	int w = (on == 0) ? 0 : gr_px(gr, full);
-	int lit = on != 0 && (eng || gr > 0.3f);
+	int lit = on != 0 && (eng || gr_lit(gr));
 	if (w > 0) fill_rect(dc, x + 63 - w, y + 3, w, 8, RGB(235, 40, 40));
 	if (lit) fill_rect(dc, x + 64, y + 3, 8, 8, RGB(235, 40, 40));
 }
@@ -1783,6 +1794,89 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	return DefWindowProcA(hwnd, msg, wp, lp);
 }
 
+/* ---- command line ---------------------------------------------------------- */
+static char g_opt_ip[S_STRINGS]; /* -i value, empty = search the network */
+
+static const char USAGE[] =
+		"Usage: wpanel [-i <ip address>] [-p <panel>] [-h]\n\n"
+		"  -i  IP address of the WING console (default: search the network)\n"
+		"  -p  strips shown at launch (default: ch1-12):\n"
+		"      ch1-12(ch)  ch13-24  ch25-36  ch37-40\n"
+		"      ch1-16  ch17-32  ch33-40\n"
+		"      aux1-8)aux)  bus1-8  bus9-16  bus1-16(bus)\n"
+		"      main1-4(main)  mtx1-8(mtx)  dca1-16(dca)";
+
+/* Lower case, without blanks: "CH 1-12" and "ch1-12" compare equal. */
+static void norm_name(const char *in, char *out, size_t n) {
+	size_t k = 0;
+	for (; *in && k + 1 < n; in++) {
+		if (*in == ' ' || *in == '_') continue;
+		out[k++] = (char) ((*in >= 'A' && *in <= 'Z') ? *in + 32 : *in);
+	}
+	out[k] = '\0';
+}
+
+/* Panel name -> index in BANKS, or -1. Besides the button labels, a few spellings
+ * for the same banks are accepted. */
+static int find_bank(const char *arg) {
+	static const struct {const char *name; int bank;} alias[] = {
+			{"ch", 0}, {"aux", 7}, {"bus", 10}, {"main", 11}, {"mtx", 12}, {"dca", 13}};
+	char a[32], b[32];
+	int k;
+
+	norm_name(arg, a, sizeof a);
+	for (k = 0; k < NBANK; k++) {
+		norm_name(BANKS[k].label, b, sizeof b);
+		if (strcmp(a, b) == 0) return k;
+	}
+	for (k = 0; k < (int) (sizeof alias / sizeof alias[0]); k++)
+		if (strcmp(a, alias[k].name) == 0) return alias[k].bank;
+	return -1;
+}
+
+/* Returns 1 to go on, 0 to quit (help shown, or a bad option reported). */
+static int parse_args(void) {
+	int k, b;
+	char msg[512];
+
+	for (k = 1; k < __argc; k++) {
+		const char *o = __argv[k], *v;
+		char opt;
+
+		if (o[0] != '-' && o[0] != '/') goto bad;
+		opt = (char) ((o[1] >= 'A' && o[1] <= 'Z') ? o[1] + 32 : o[1]);
+		if (opt == 'h' || opt == '?') {
+			MessageBoxA(NULL, USAGE, "wpanel", MB_OK | MB_ICONINFORMATION);
+			return 0;
+		}
+		if (opt != 'i' && opt != 'p') goto bad;
+		if (o[2]) v = o + 2;                        /* -i192.168.1.5 */
+		else if (k + 1 < __argc) v = __argv[++k];   /* -i 192.168.1.5 */
+		else {
+			snprintf(msg, sizeof msg, "Option %s needs a value.\n\n%s", o, USAGE);
+			MessageBoxA(NULL, msg, "wpanel", MB_OK | MB_ICONERROR);
+			return 0;
+		}
+		if (opt == 'i') {
+			snprintf(g_opt_ip, sizeof g_opt_ip, "%s", v);
+		} else {
+			if ((b = find_bank(v)) < 0) {
+				snprintf(msg, sizeof msg, "Unknown panel \"%s\".\n\n%s", v, USAGE);
+				MessageBoxA(NULL, msg, "wpanel", MB_OK | MB_ICONERROR);
+				return 0;
+			}
+			g_bank = b; /* the window is created with this bank showing */
+			g_base = BANKS[b].base;
+			g_nvis = BANKS[b].count;
+		}
+	}
+	return 1;
+bad:
+	snprintf(msg, sizeof msg, "Unknown argument \"%s\".\n\n%s", __argv[k], USAGE);
+	MessageBoxA(NULL, msg, "wpanel", MB_OK | MB_ICONERROR);
+	return 0;
+}
+
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
 	WNDCLASSA wc = {0};
 	DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
@@ -1794,8 +1888,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
 	(void) prev;
 	(void) cmd;
 
+	if (!parse_args()) return 0;
 	init_sources();
-	client_w = client_width(12);
+	client_w = client_width(g_nvis);
 	client_h = Y_STATUS + H_STATUS + BOTTOM_PAD;
 	rc.left = rc.top = 0;
 	rc.right = client_w;
@@ -1815,6 +1910,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
 
 	hwnd = CreateWindowExA(0, wc.lpszClassName, WPANEL_TITLE, style, CW_USEDEFAULT, CW_USEDEFAULT,
 			rc.right - rc.left, rc.bottom - rc.top, NULL, NULL, inst, NULL);
+	if (g_opt_ip[0]) SetWindowTextA(g_ip, g_opt_ip); /* -i: do_connect() uses the address box */
 	apply_layout();
 	ShowWindow(hwnd, show);
 	UpdateWindow(hwnd);
