@@ -7,15 +7,17 @@
  *       -L<wapi lib dir> -lwapi -lws2_32 -lgdi32 -mwindows
  *
  * The right-hand strip is the OUTPUT being edited (a BUS, a MATRIX or a MAIN, chosen in the
- *   top bar): scribble (name, color), meter, DYN state, MUTE and the output fader. This can be
- *   locked to a forced value at launch time.
+ * top bar): scribble (name, colour), meter, DYN state, MUTE and the output fader.
  * The strips on the left are the SOURCES feeding that output. Each shows what it sends to it:
  *   - send fader (level)
  *   - ON / OFF of the send
- *   - PRE / POST / GRP (group)
+ *   - PRE / POST / GRP (group, light blue): click cycles PRE -> POST -> GRP for channel and
+ *     aux sends to a bus; the other sends only have PRE / POST
  *   - pan knob and its OFF / ON / REV selector. These exist only for channel and aux
- *     sends to a bus; Other send do not have pan control.
- * A column of buttons at the left let the user choose which sources are shown (same idea as wpanel):
+ *     sends to a bus: for every other send the pan controls are not shown. With the selector
+ *     on ON or REV the knob is grayed out and cannot be moved: it shows the pan of the channel
+ *     (aux) itself, as held by the WING (mirrored for REV).
+ * A column of buttons at the left chooses which sources are shown (same idea as wpanel):
  *   CH by 8, by 12, by 16, AUX 1-8, BUS 1-8, 9-16, 1-16, and MAIN 1-4 (the only sources a
  *   matrix has besides buses). Banks that cannot feed the chosen output are grayed out.
  *   When the output is a bus, that bus is left out of the bank (a bus cannot send to itself).
@@ -25,14 +27,17 @@
  *   output MTX n  : BUS, MAIN
  *   output MAIN n : CH, AUX, BUS
  *
- * Almost everything is two-way: changes made on the WING show up here and vice versa. Meters
- *   for the output channel are WING-> wsends only.
+ * Almost everything is two-way: changes made on the WING show up here and vice versa.
  *
  * Mouse: drag a fader or click on its track to set a level, double-click a fader for 0 dB.
- *        When enabled, drag the pan knob up or down, double-click it to center.
+ *        Drag the pan knob up or down, double-click it to center.
  *
  * History:
  * v 0.1.0: Initial version
+ * v 0.1.1: Output choice lock (-l); -p renamed -s
+ *          PRE -> POST -> GRP cycle on sends that have a MODE; GRP in light blue
+ *          Pan knob grayed out and not editable while the pan link is ON or REV; it follows the console
+ * v 0.1.2: Linked pan knob shows the channel's own pan (mirrored for REV), read from the console
  */
 #include <windows.h>
 #include <stdio.h>
@@ -71,7 +76,7 @@
 #define NOUT    28
 
 typedef struct {
-	wtoken mute, fdr, dname, dcol, led, dyn_on, col, clink;
+	wtoken mute, fdr, dname, dcol, led, dyn_on, col, clink, pan;
 } Src;
 static Src SRC[NSRC];
 
@@ -81,7 +86,7 @@ static Src SRC[NSRC];
 #define LINK_MAIN(N)  0
 #define LINK_MTX(N)   0
 #define SFIELDS(P, N) {P##_##N##_MUTE, P##_##N##_FDR, P##_##N##_$NAME, P##_##N##_$COL, \
-                       P##_##N##_LED, P##_##N##_DYN_ON, P##_##N##_COL, LINK_##P(N)}
+                       P##_##N##_LED, P##_##N##_DYN_ON, P##_##N##_COL, LINK_##P(N), P##_##N##_PAN}
 
 /* Tokens of one family sit at a constant distance in wapi.h's enum: describe the
  * first two strips, the rest follows. */
@@ -221,7 +226,7 @@ static void write_enum(wtoken tok, wtype ty, int state, const char *const *strs,
 }
 
 /* ---- token -> (id, field) table, for event dispatch ---------------------- */
-enum {F_SON, F_SLVL, F_SPRE, F_SMODE, F_SPAN, F_SPLINK,     /* send fields (id = source)   */
+enum {F_SON, F_SLVL, F_SPRE, F_SMODE, F_SPAN, F_SPLINK, F_CPAN, /* send fields (id = source); F_CPAN: the source's own pan */
 	F_NAME, F_COL, F_LED, F_CCOL,                           /* scribble (source or output) */
 	F_MUTE, F_FDR, F_DYN};                                  /* output strip                */
 typedef struct {
@@ -348,7 +353,7 @@ enum {
 #define C_ON        RGB( 60, 160,  70)
 #define C_PRE       RGB(232, 140,  30)
 #define C_POST      RGB( 60,  96, 168)
-#define C_GRP       RGB(110, 110, 130)
+#define C_GRP       RGB(130, 200, 240)   /* light blue */
 #define C_REV       RGB(150,  70, 170)
 
 /* WING color indices 1..18 (WING Remote Protocols document). Index 0: scribble off / unknown. */
@@ -371,8 +376,8 @@ static const int SCALE_LABELS[] = {10, 5, 0, -5, -10, -20, -30, -40, -50, -60};
 static int Mainloop = 1;
 static HWND g_wnd, g_ip, g_connect, g_status, g_outcb, g_bankbtn[NBANK];
 static HFONT g_font, g_bold, g_small, g_smallbold, g_tiny;
-static HBRUSH g_bg, g_br_knob;
-static HPEN g_pen_knob, g_pen_ind;
+static HBRUSH g_bg, g_br_knob, g_br_knob_off;
+static HPEN g_pen_knob, g_pen_ind, g_pen_ind_off; /* *_off: knob followed from the console only (pan link ON / REV) */
 static int g_connected = 0;
 
 static int g_lock = 0;           /* locked [1] or open [0] output choice       */
@@ -398,6 +403,28 @@ static int g_splink[NSRC_IN];    /* -1 unknown, 0 OFF, 1 ON, 2 REV          */
 static float g_slvl[NSRC_IN], g_span[NSRC_IN];
 static int g_slvl_ok[NSRC_IN], g_span_ok[NSRC_IN];
 static DWORD g_sk_at[NSRC_IN];   /* tick count of the last full read, 0 = never */
+static int g_pan_dirty[NSRC_IN]; /* pan value to be read again (its link mode changed) */
+static int g_dirty_pan;          /* at least one g_pan_dirty is set */
+static float g_cpan[NSRC_IN];    /* the source's own (channel / aux) pan, followed by the send when linked */
+static int g_cpan_ok[NSRC_IN];
+
+/* With pan link ON or REV the console drives the send pan from the channel pan: the knob
+ * is grayed out, it only follows the console. */
+static int pan_locked(int s) {
+	return g_splink[s] == 1 || g_splink[s] == 2;
+}
+
+/* Pan shown by the knob of source s, and whether it is known. Linked ON: the channel's pan;
+ * linked REV: the same, mirrored (set PAN_REV_MIRROR to 0 if the console does not mirror it). */
+#define PAN_REV_MIRROR 1
+static int knob_value(int s, float *pan) {
+	if (pan_locked(s) && g_cpan_ok[s]) {
+		*pan = (g_splink[s] == 2 && PAN_REV_MIRROR) ? -g_cpan[s] : g_cpan[s];
+		return 1;
+	}
+	*pan = g_span[s];
+	return g_span_ok[s];
+}
 
 /* output strip meter */
 #define NO_LEVEL (-128.0f)
@@ -619,7 +646,11 @@ static void set_spre(int s, int v) {
 	if (g_spre[s] != v) { g_spre[s] = v; inv_gid(s, ZV_PRE); }
 }
 static void set_splink(int s, int v) {
-	if (g_splink[s] != v) { g_splink[s] = v; inv_gid(s, ZV_PMODE); }
+	if (g_splink[s] != v) {
+		g_splink[s] = v;
+		inv_gid(s, ZV_PMODE);
+		inv_gid(s, ZV_PAN); /* the knob is grayed out / released with the link */
+	}
 }
 static void set_slvl(int s, float v) {
 	if (g_slvl_ok[s] && ((g_slvl[s] < v + EPSIL) && (g_slvl[s] > v - EPSIL))) return;
@@ -632,6 +663,12 @@ static void set_span(int s, float v) {
 	g_span[s] = v;
 	g_span_ok[s] = 1;
 	inv_gid(s, ZV_PAN);
+}
+static void set_cpan(int s, float v) {
+	if (g_cpan_ok[s] && ((g_cpan[s] < v + EPSIL) && (g_cpan[s] > v - EPSIL))) return;
+	g_cpan[s] = v;
+	g_cpan_ok[s] = 1;
+	if (pan_locked(s)) inv_gid(s, ZV_PAN); /* only shown while the link is ON / REV */
 }
 
 /* Forget the meter values (new output, connecting). */
@@ -653,7 +690,11 @@ static void reset_sends(void) {
 		g_slvl_ok[s] = g_span_ok[s] = 0;
 		g_slvl[s] = g_span[s] = 0;
 		g_sk_at[s] = 0;
+		g_pan_dirty[s] = 0;
+		g_cpan_ok[s] = 0;
+		g_cpan[s] = 0;
 	}
+	g_dirty_pan = 0;
 }
 
 /* Forget everything known about the console. */
@@ -733,6 +774,7 @@ static void build_token_table(void) {
 		tt_add(&n, t.mode, s, F_SMODE);
 		tt_add(&n, t.pan, s, F_SPAN);
 		tt_add(&n, t.plink, s, F_SPLINK);
+		if (t.pan) tt_add(&n, SRC[s].pan, s, F_CPAN); /* the channel's own pan, for the linked knob */
 		tt_add(&n, SRC[s].dname, s, F_NAME);
 		tt_add(&n, SRC[s].dcol, s, F_COL);
 		tt_add(&n, SRC[s].led, s, F_LED);
@@ -770,7 +812,7 @@ static void refresh_name(int g) {
 	if (wGetTokenStringTimed(SRC[g].dname, buf, RESYNC_WAIT_US) == WSUCCESS) set_name(g, buf);
 }
 
-/* Name and color of what a strip shows: read once, then kept current by events. */
+/* Name and colour of what a strip shows: read once, then kept current by events. */
 static void read_scribble(int g) {
 	if (g_name_ok[g]) return;
 	refresh_name(g);
@@ -807,6 +849,7 @@ static void read_send(int s) {
 	}
 	if (t.pan) {
 		if (wGetTokenFloatTimed(t.pan, &f, RESYNC_WAIT_US) == WSUCCESS) set_span(s, f);
+		if (wGetTokenFloatTimed(SRC[s].pan, &f, RESYNC_WAIT_US) == WSUCCESS) set_cpan(s, f);
 		v = read_enum(t.plink, g_ty_plink, PLINK_STR, PLINK_INT);
 		if (v >= 0) set_splink(s, v);
 	}
@@ -1002,11 +1045,18 @@ static void handle_event(const wTV *e) {
 	case F_SPAN:  if (!(g_drag == DRAG_KNOB && g_drag_idx >= 0 && g_vis[g_drag_idx] == s))
 	                  set_span(s, ev_float(e));
 	              break;
-	case F_SPLINK: v = ev_enum(e, PLINK_STR, PLINK_INT); if (v >= 0) set_splink(s, v); break;
+	case F_CPAN:  set_cpan(s, ev_float(e)); break;
+	case F_SPLINK: v = ev_enum(e, PLINK_STR, PLINK_INT);
+	              if (v >= 0) {
+	                  set_splink(s, v);
+	                  g_pan_dirty[s] = 1; /* the console may have moved the pan with the link */
+	                  g_dirty_pan = 1;
+	              }
+	              break;
 	case F_NAME:  set_name(s, (e->type == S32 && e->d.sdata) ? e->d.sdata : ""); break;
 	case F_COL:   set_col(s, ev_int(e)); break;
 	case F_LED:   set_led(s, ev_int(e) ? 1 : 0); break;
-	case F_CCOL:  g_name_dirty[s] = 1; g_dirty_any = 1; break; /* strip color / source link: re-read $name, $col */
+	case F_CCOL:  g_name_dirty[s] = 1; g_dirty_any = 1; break; /* strip colour / source link: re-read $name, $col */
 	case F_MUTE:  set_mute(s, ev_int(e) ? 1 : 0); break;
 	case F_FDR:   if (!(g_drag == DRAG_FDR && g_drag_idx == IDX_OUT)) set_fdr(s, ev_float(e)); break;
 	case F_DYN:   set_dyn_on(s, ev_int(e) ? 1 : 0); break;
@@ -1038,7 +1088,7 @@ static void pump_events(void) {
 			if (g_tv[k].type == S32 && g_tv[k].d.sdata) free(g_tv[k].d.sdata);
 		}
 
-		if (g_dirty_any) { /* names / colors flagged by the events above */
+		if (g_dirty_any) { /* names / colours flagged by the events above */
 			g_dirty_any = 0;
 			for (g = 0; g < NSRC; g++)
 				if (g_name_dirty[g]) {
@@ -1058,6 +1108,22 @@ static void pump_events(void) {
 			read_output();
 			read_visible();
 			set_status("Connected.");
+		}
+	}
+	if (g_dirty_pan) { /* pan of sends whose link mode changed: take the value the console now holds */
+		g_dirty_pan = 0;
+		for (i = 0; i < g_nvis; i++) {
+			int s = g_vis[i];
+			if (g_pan_dirty[s]) {
+				SendTok t;
+				float f;
+				g_pan_dirty[s] = 0;
+				if (send_tokens(s, g_out, &t) && t.pan) {
+					if (!(g_drag == DRAG_KNOB && g_drag_idx == i)
+							&& wGetTokenFloatTimed(t.pan, &f, RESYNC_WAIT_US) == WSUCCESS) set_span(s, f);
+					if (wGetTokenFloatTimed(SRC[s].pan, &f, RESYNC_WAIT_US) == WSUCCESS) set_cpan(s, f);
+				}
+			}
 		}
 	}
 	flush_meter_paint();
@@ -1091,11 +1157,14 @@ static void toggle_send_on(int i) {
 	set_son(s, on);
 }
 
-/* PRE <-> POST; from GRP (or unknown) go to PRE. */
+/* Sends that have a MODE (channel and aux to a bus) cycle PRE -> POST -> GRP -> PRE.
+ * The others only have a PRE on/off: PRE <-> POST. From an unknown state go to PRE. */
 static void toggle_pre(int i) {
 	SendTok t;
-	int s = g_vis[i], next = (g_spre[s] == 1) ? 0 : 1;
+	int s = g_vis[i], next;
 	if (!send_tokens(s, g_out, &t)) return;
+	if (t.mode) next = (g_spre[s] == 1) ? 0 : (g_spre[s] == 0) ? 2 : 1;
+	else        next = (g_spre[s] == 1) ? 0 : 1;
 	if (t.mode) write_enum(t.mode, g_ty_mode, next, MODE_STR, MODE_INT);
 	else        wSetTokenInt(t.pre, next);
 	set_spre(s, next);
@@ -1108,6 +1177,8 @@ static void cycle_plink(int i) {
 	if (!send_tokens(s, g_out, &t) || !t.plink) return;
 	write_enum(t.plink, g_ty_plink, next, PLINK_STR, PLINK_INT);
 	set_splink(s, next);
+	g_pan_dirty[s] = 1; /* the pan value may change with the link: read it at the next tick */
+	g_dirty_pan = 1;
 }
 
 /* ---- fader and knob: mouse position <-> value ------------------------------ */
@@ -1179,7 +1250,7 @@ static void drag_fader(int y) {
 static void drag_knob(int y) {
 	float p;
 
-	if (g_drag != DRAG_KNOB) return;
+	if (g_drag != DRAG_KNOB || pan_locked(g_vis[g_drag_idx])) return; /* the link took over the pan */
 	p = g_drag_p0 + (float) (g_drag_y0 - y);
 	if (p > 100.0f) p = 100.0f;
 	if (p < -100.0f) p = -100.0f;
@@ -1211,7 +1282,7 @@ static int hit(int x, int y, int *zone) {
 		} else {
 			if (x >= bx && x < bx + W_BTN && y >= Y_ON && y < Y_ON + H_BTN)          *zone = Z_ON;
 			else if (x >= bx && x < bx + W_BTN && y >= Y_PRE && y < Y_PRE + H_BTN)   *zone = Z_PRE;
-			else if (g_vpan[i] && x >= sx + 8 && x < sx + STRIP_W - 8 && y >= Y_PAN && y < Y_PAN + H_PAN) *zone = Z_KNOB;
+			else if (g_vpan[i] && !pan_locked(g_vis[i]) && x >= sx + 8 && x < sx + STRIP_W - 8 && y >= Y_PAN && y < Y_PAN + H_PAN) *zone = Z_KNOB;
 			else if (g_vpan[i] && x >= bx && x < bx + W_BTN && y >= Y_PMODE && y < Y_PMODE + H_PMODE)     *zone = Z_PMODE;
 		}
 		return i;
@@ -1510,7 +1581,7 @@ static int zone_dirty(const RECT *dirty, int i, int zone) {
 	return IntersectRect(&x, dirty, &z);
 }
 
-/* Scribble strip: number (label), name and color. */
+/* Scribble strip: number (label), name and colour. */
 static void draw_scribble(HDC dc, int sx, int g, const char *label) {
 	COLORREF sc = (g_led[g] != 0 && g_col[g] >= 1 && g_col[g] <= NCOLORS) ? WCOL[g_col[g]] : WCOL[0];
 	COLORREF tc = (299 * GetRValue(sc) + 587 * GetGValue(sc) + 114 * GetBValue(sc)) / 1000 > 150 ?
@@ -1550,7 +1621,7 @@ static void draw_fader(HDC dc, int sx, int ok, float db) {
 }
 
 /* Pan knob (needle from -135 to +135 degrees) and its value. */
-static void draw_knob(HDC dc, int sx, int ok, float pan) {
+static void draw_knob(HDC dc, int sx, int ok, float pan, int locked) {
 	int cx = sx + STRIP_W / 2, cy = Y_PAN + KNOB_R + 1;
 	double a = (ok ? pan : 0.0) / 100.0 * 135.0 * 3.14159265358979 / 180.0;
 	HGDIOBJ op, ob;
@@ -1558,9 +1629,9 @@ static void draw_knob(HDC dc, int sx, int ok, float pan) {
 
 	fill_rect(dc, sx + 4, Y_PAN, STRIP_W - 8, H_PAN, C_BG);
 	op = SelectObject(dc, g_pen_knob);
-	ob = SelectObject(dc, g_br_knob);
+	ob = SelectObject(dc, locked ? g_br_knob_off : g_br_knob);
 	Ellipse(dc, cx - KNOB_R, cy - KNOB_R, cx + KNOB_R + 1, cy + KNOB_R + 1);
-	SelectObject(dc, g_pen_ind);
+	SelectObject(dc, locked ? g_pen_ind_off : g_pen_ind);
 	MoveToEx(dc, cx, cy, NULL);
 	LineTo(dc, cx + (int) (sin(a) * (KNOB_R - 4) + (sin(a) >= 0 ? 0.5 : -0.5)),
 			cy - (int) (cos(a) * (KNOB_R - 4) + 0.5));
@@ -1571,7 +1642,7 @@ static void draw_knob(HDC dc, int sx, int ok, float pan) {
 	else if (pan > 0.5f)   snprintf(buf, sizeof buf, "R%d", (int) (pan + 0.5f));
 	else                   snprintf(buf, sizeof buf, "C");
 	SelectObject(dc, g_small);
-	txt(dc, RGB(20, 20, 20), sx + 4, Y_PAN + 2 * KNOB_R + 3, STRIP_W - 8, 14, DT_CENTER | DT_VCENTER, buf);
+	txt(dc, locked ? RGB(110, 110, 112) : RGB(20, 20, 20), sx + 4, Y_PAN + 2 * KNOB_R + 3, STRIP_W - 8, 14, DT_CENTER | DT_VCENTER, buf);
 }
 
 /* Source strip i, limited to the zones that intersect the dirty rectangle. */
@@ -1595,7 +1666,7 @@ static void draw_source(HDC dc, int i, const RECT *dirty) {
 		if (zone_dirty(dirty, i, ZV_PRE)) {
 			int p = g_spre[s];
 			button_ns(dc, bx, Y_PRE, W_BTN, H_BTN, p == 1 ? C_PRE : p == 0 ? C_POST : p == 2 ? C_GRP : C_UNKNOWN,
-					p == 1 ? RGB(0, 0, 0) : RGB(255, 255, 255), p == 1 ? "PRE" : p == 0 ? "POST" : p == 2 ? "GRP" : "--");
+					(p == 1 || p == 2) ? RGB(0, 0, 0) : RGB(255, 255, 255), p == 1 ? "PRE" : p == 0 ? "POST" : p == 2 ? "GRP" : "--");
 		}
 		if (g_vpan[i] && zone_dirty(dirty, i, ZV_PMODE)) {
 			int m = g_splink[s];
@@ -1603,7 +1674,11 @@ static void draw_source(HDC dc, int i, const RECT *dirty) {
 					RGB(255, 255, 255), m == 0 ? "OFF" : m == 1 ? "ON" : m == 2 ? "REV" : "--");
 		}
 	}
-	if (g_vpan[i] && zone_dirty(dirty, i, ZV_PAN)) draw_knob(dc, sx, g_span_ok[s], g_span[s]);
+	if (g_vpan[i] && zone_dirty(dirty, i, ZV_PAN)) {
+		float kp;
+		int kok = knob_value(s, &kp);
+		draw_knob(dc, sx, kok, kp, pan_locked(s));
+	}
 	if (zone_dirty(dirty, i, ZV_FDR)) draw_fader(dc, sx, g_slvl_ok[s], g_slvl[s]);
 	SelectObject(dc, oldfont);
 }
@@ -1700,6 +1775,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		g_br_knob = CreateSolidBrush(RGB(58, 58, 62));
 		g_pen_knob = CreatePen(PS_SOLID, 1, RGB(20, 20, 22));
 		g_pen_ind = CreatePen(PS_SOLID, 3, RGB(255, 255, 255));
+		g_br_knob_off = CreateSolidBrush(RGB(150, 150, 152)); /* knob driven by the console (pan link ON / REV) */
+		g_pen_ind_off = CreatePen(PS_SOLID, 3, RGB(205, 205, 207));
 		g_font = mkfont(15, FW_NORMAL);
 		g_bold = mkfont(17, FW_BOLD);
 		g_small = mkfont(12, FW_NORMAL);
@@ -1821,6 +1898,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		DeleteObject(g_br_knob);
 		DeleteObject(g_pen_knob);
 		DeleteObject(g_pen_ind);
+		DeleteObject(g_br_knob_off);
+		DeleteObject(g_pen_ind_off);
 		PostQuitMessage(0);
 		Mainloop = 0;
 		return 0;
@@ -1970,7 +2049,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
 	wc.lpszClassName = "wsendsWnd";
 	RegisterClassA(&wc);
 
-	FreeConsole();
+	//FreeConsole();
 
 	hwnd = CreateWindowExA(0, wc.lpszClassName, WSENDS_TITLE, style, CW_USEDEFAULT, CW_USEDEFAULT,
 			rc.right - rc.left, rc.bottom - rc.top, NULL, NULL, inst, NULL);
