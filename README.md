@@ -18,8 +18,6 @@ A WING panel interface you can use as a remote surface or control tool for your 
 WING banks can be selected, adjusting the application window size to minimize screen space use. FX controls are not part of the app at this time.
 
 ## wsends v 0.1.0 - (c) 2026 - Patrick-Gilles Maillot
-A WING sends/monitors application you can use as a remote control tool for your monitor or in-ear mixing needs; It provides a selected output (which can be locked so the end-user doesn't mess up with someone else's monitor),  interfacing with a real console over the network (automatically finding the console), and providing fader, on/off, tap/post/grp, and when applicable, pan for all sends to the selected output. The user can therefore create and manage his/her own mix for in-ear or monitoring.  WING banks can be selected, adjusting the application window size to minimize screen space use.
-
-
+A WING sends/monitors application you can use as a remote control tool for your monitor or in-ear mixing needs; It provides a selected output (which can be locked so the end-user doesn't mess up with someone else's monitor), interfacing with a real console over the network (automatically finding the console), and providing fader, on/off, tap/post/grp, and when applicable, pan for all sends to the selected output. The user can therefore create and manage his/her own mix for in-ear or monitoring. WING banks can be selected from buttons situated on the left side of the application, adjusting the window size and optimize screen space use. This application has been created with the help from ClaudeAI, using wapi; It intentionally shares many similarities with wpanel.
 
 --------------------------------------------------------------------------------------
