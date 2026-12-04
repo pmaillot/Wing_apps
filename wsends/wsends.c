@@ -27,6 +27,18 @@
  *   output MTX n  : BUS, MAIN
  *   output MAIN n : CH, AUX, BUS
  *
+ * OUTPUT view (button in the top bar, or -v output): the sources give way to the EQ of the
+ * output, 8 bands of the STD EQ model (L, 1..6, H): graph with draggable band handles, band
+ * selection, gain / Q / frequency readouts and sliders, shelf / cut type for the L and H bands,
+ * TILT, MIX (0..125), EQ ON and BAND SOLO. Other EQ models: ON, model, MIX and solos only.
+ * The mouse wheel changes the Q of the selected band; double-click a handle for 0 dB.
+ *
+ * OUTPUT DYN view: the dynamics of the output (WING compressor COMP and expander EXP): ON, model, GAIN,
+ * MIX, key (side chain) source, filter (type, frequency, Q) and solo; the static curve (threshold handle at
+ * its right edge) with the signal moving along it and a LED-like level meter at its left; the ENVELOPE
+ * (attack, hold, release handles), DETECTOR (PEAK / RMS), AUTO ENV, THRESHOLD, RATIO, KNEE, ATTACK, HOLD, RELEASE.
+ * The view is chosen from the button of the top bar (-v mixer, eq or dyn).
+ *
  * Almost everything is two-way: changes made on the WING show up here and vice versa.
  *
  * Mouse: drag a fader or click on its track to set a level, double-click a fader for 0 dB.
@@ -38,6 +50,10 @@
  *          PRE -> POST -> GRP cycle on sends that have a MODE; GRP in light blue
  *          Pan knob grayed out and not editable while the pan link is ON or REV; it follows the console
  * v 0.1.2: Linked pan knob shows the channel's own pan (mirrored for REV), read from the console
+ * v 0.2.0: MIXER / OUTPUT view button, EQ panel (STD model) for the output; -v option
+ * v 0.3.0: OUTPUT DYN view (COMP / EXP); the view button opens a menu
+ * v 0.2.1: (curve redrawn when MIX changes) EQ MIX 0..125 (curve scaled by the mix), graph +/-20 dB, tilt direction, no Q for shelves,
+ *          BAND SOLO uses $SOLO (EQ SOLO button and $SOLOBD removed), new slider layout
  */
 #include <windows.h>
 #include <stdio.h>
@@ -77,6 +93,8 @@
 
 typedef struct {
 	wtoken mute, fdr, dname, dcol, led, dyn_on, col, clink, pan;
+	wtoken eq_on, eq_mdl, eq_mix, eq_solo, eq1; /* output EQ (BUS, MAIN, MTX only) */
+	wtoken dyn_mdl, dyn_mix, dyn_gain, dyn1, dsc_type, dsc_f, dsc_q, dsc_src, dsc_solo; /* output dynamics and its key */
 } Src;
 static Src SRC[NSRC];
 
@@ -85,8 +103,24 @@ static Src SRC[NSRC];
 #define LINK_BUS(N)   0
 #define LINK_MAIN(N)  0
 #define LINK_MTX(N)   0
+/* EQ tokens exist for the outputs (BUS, MAIN, MTX); channels and aux are never an output */
+#define EQT_CH(N, F)   0
+#define EQT_AUX(N, F)  0
+#define EQT_BUS(N, F)  BUS_##N##_EQ_##F
+#define EQT_MAIN(N, F) MAIN_##N##_EQ_##F
+#define EQT_MTX(N, F)  MTX_##N##_EQ_##F
+#define DYT_CH(N, F)   0
+#define DYT_AUX(N, F)  0
+#define DYT_BUS(N, F)  BUS_##N##_##F
+#define DYT_MAIN(N, F) MAIN_##N##_##F
+#define DYT_MTX(N, F)  MTX_##N##_##F
 #define SFIELDS(P, N) {P##_##N##_MUTE, P##_##N##_FDR, P##_##N##_$NAME, P##_##N##_$COL, \
-                       P##_##N##_LED, P##_##N##_DYN_ON, P##_##N##_COL, LINK_##P(N), P##_##N##_PAN}
+                       P##_##N##_LED, P##_##N##_DYN_ON, P##_##N##_COL, LINK_##P(N), P##_##N##_PAN, \
+                       EQT_##P(N, ON), EQT_##P(N, MDL), EQT_##P(N, MIX), EQT_##P(N, $SOLO), \
+                       EQT_##P(N, 1), \
+                       DYT_##P(N, DYN_MDL), DYT_##P(N, DYN_MIX), DYT_##P(N, DYN_GAIN), DYT_##P(N, DYN_1), \
+                       DYT_##P(N, DYNSC_TYPE), DYT_##P(N, DYNSC_F), DYT_##P(N, DYNSC_Q), DYT_##P(N, DYNSC_SRC), \
+                       DYT_##P(N, DYNSC_$SOLO)}
 
 /* Tokens of one family sit at a constant distance in wapi.h's enum: describe the
  * first two strips, the rest follows. */
@@ -228,7 +262,9 @@ static void write_enum(wtoken tok, wtype ty, int state, const char *const *strs,
 /* ---- token -> (id, field) table, for event dispatch ---------------------- */
 enum {F_SON, F_SLVL, F_SPRE, F_SMODE, F_SPAN, F_SPLINK, F_CPAN, /* send fields (id = source); F_CPAN: the source's own pan */
 	F_NAME, F_COL, F_LED, F_CCOL,                           /* scribble (source or output) */
-	F_MUTE, F_FDR, F_DYN};                                  /* output strip                */
+	F_MUTE, F_FDR, F_DYN,                                   /* output strip                */
+	F_EQON, F_EQMDL, F_EQMIX, F_EQSOLO, F_EQP,  /* output EQ (F_EQP: id = parameter number) */
+	F_DYMDL, F_DYMIX, F_DYGAIN, F_DYP, F_DSC};              /* output dynamics (F_DYP: id = DYN_n, F_DSC: id = key item) */
 typedef struct {
 	int tok;
 	int prio;           /* insertion order: first one wins when a token is shared */
@@ -282,7 +318,7 @@ static const Bank BANKS[] = {
 #define IDX_OUT NSTRIP     /* strip index of the output strip           */
 
 /* ---- layout (pixels) ----------------------------------------------------- */
-#define WSENDS_VERSION "0.1.0"
+#define WSENDS_VERSION "0.3.0"
 #define WSENDS_TITLE   "wsends - (c) 2026 - Patrick-Gilles Maillot - v " WSENDS_VERSION
 
 #define STRIP_W      90
@@ -325,6 +361,27 @@ static const Bank BANKS[] = {
 #define RIGHT_PAD    X_MARGIN
 #define BOTTOM_PAD   6
 
+/* EQ panel (OUTPUT view): replaces the sources, left of the output strip */
+#define EQ_X         X_MARGIN
+#define EQ_W         820
+#define EQ_Y         (STRIP_TOP + 4)
+#define EQ_HEAD_H    40
+#define EQ_BANDW     100
+#define EQ_BH        34
+#define EQ_BPITCH    38
+#define EQ_RH        56                       /* readouts row (type, gain, Q, freq) */
+#define EQ_RY        (STRIP_BOT - 2 - EQ_RH)
+#define EQ_GX        EQ_X
+#define EQ_GY        (EQ_Y + EQ_HEAD_H + 6)
+#define EQ_GW        (EQ_W - EQ_BANDW - 8)
+#define EQ_GH        (EQ_RY - 8 - EQ_GY)
+#define EQ_BX        (EQ_GX + EQ_GW + 8)
+#define EQ_PX0       (EQ_GX + 10)
+#define EQ_PX1       (EQ_GX + EQ_GW - 10)
+#define EQ_PY0       (EQ_GY + 20)
+#define EQ_PY1       (EQ_GY + EQ_GH - 18)
+#define C_EQBG       RGB(36, 36, 40)
+
 /* cached artwork (sprites) geometry */
 #define MTR_W        (W_BTN + 4)
 #define GR_W         74
@@ -340,6 +397,7 @@ enum {
 	ID_CONNECT,
 	ID_OUT,
 	ID_STATUS,
+	ID_VIEW,
 	ID_BANK0 = 300
 };
 #define WM_STARTUP   (WM_APP + 1)
@@ -374,7 +432,10 @@ static const int SCALE_LABELS[] = {10, 5, 0, -5, -10, -20, -30, -40, -50, -60};
 
 /* ---- state -------------------------------------------------------------- */
 static int Mainloop = 1;
-static HWND g_wnd, g_ip, g_connect, g_status, g_outcb, g_bankbtn[NBANK];
+static HWND g_wnd, g_ip, g_connect, g_status, g_outcb, g_viewbtn, g_bankbtn[NBANK];
+enum {VIEW_MIXER, VIEW_EQ, VIEW_DYN};
+#define PANEL_VIEW() (g_view != VIEW_MIXER) /* EQ or DYN panel in place of the sources */
+static int g_view = VIEW_MIXER;
 static HFONT g_font, g_bold, g_small, g_smallbold, g_tiny;
 static HBRUSH g_bg, g_br_knob, g_br_knob_off;
 static HPEN g_pen_knob, g_pen_ind, g_pen_ind_off; /* *_off: knob followed from the console only (pan link ON / REV) */
@@ -431,6 +492,15 @@ static int knob_value(int s, float *pan) {
 static float g_lvl[2];
 static float g_dyn_gr;
 static int g_dyn_eng;
+static float g_dyn_key = NO_LEVEL;   /* level seen by the dynamics (key), dB */
+/* The key word of the meter record is not in dB / 256 like the levels: measured on a console with a 1 kHz sine,
+ * the word / 256 reads -96.2, -56.2, -28.2, -16.4 for sources at -40, -20, -6, 0 dB, where the console's own
+ * DYN meter shows -48, -27, -15, -8 dB: the level in dB is half of what the word / 256 gives. */
+#define DY_KEY_CAL(m) ((m) * 0.5f)
+static float g_dy_lo = NO_LEVEL, g_dy_hi = NO_LEVEL; /* range of the key level over the last window (yellow part of the curve) */
+static float g_kw_min = 1e9f, g_kw_max = -1e9f;      /* window being collected */
+static DWORD g_kw_t;
+static int g_dy_dirty;
 static int g_clip_shown[2];
 static DWORD g_clip_until[2];
 static int g_meter_dirty;
@@ -439,7 +509,7 @@ static int g_meter_port_ok;
 static int g_meter_id;
 
 /* mouse interaction state */
-enum {DRAG_NONE, DRAG_FDR, DRAG_KNOB};
+enum {DRAG_NONE, DRAG_FDR, DRAG_KNOB, DRAG_EQH, DRAG_EQS, DRAG_DYS, DRAG_DYT, DRAG_DYE};
 static int g_drag = DRAG_NONE;
 static int g_drag_idx = -1;      /* strip being dragged (IDX_OUT for the output fader) */
 static int g_drag_dy, g_drag_y0;
@@ -511,6 +581,7 @@ static int src_x(int i) {
 
 static int out_x(void) {
 	int n = g_nvis > 0 ? g_nvis : 1;
+	if (PANEL_VIEW()) return EQ_X + EQ_W + OUT_GAP;
 	return src_x(n - 1) + STRIP_W + OUT_GAP;
 }
 
@@ -519,7 +590,8 @@ static int strip_x(int i) {
 }
 
 static int client_width(void) {
-	return out_x() + X_BTN + W_BTN + RIGHT_PAD;
+	int w = out_x() + X_BTN + W_BTN + RIGHT_PAD;
+	return w < X_MARGIN + 450 + 160 + RIGHT_PAD ? X_MARGIN + 450 + 160 + RIGHT_PAD : w; /* room for the top bar */
 }
 
 /* y of bank button k, with a gap between the groups of buttons */
@@ -598,6 +670,7 @@ static void invalidate_zone_i(int i, int zone) {
 static int idx_of(int g) {
 	int i;
 	if (g == out_gid(g_out)) return IDX_OUT;
+	if (PANEL_VIEW()) return -1;
 	for (i = 0; i < g_nvis; i++)
 		if (g_vis[i] == g) return i;
 	return -1;
@@ -617,8 +690,9 @@ static void invalidate_all(void) {
 static void set_mute(int g, int v) {
 	if (g_mute[g] != v) { g_mute[g] = v; inv_gid(g, ZV_MUTE); }
 }
+static void inv_dyn(int zones);
 static void set_dyn_on(int g, int v) {
-	if (g_dyn_on[g] != v) { g_dyn_on[g] = v; inv_gid(g, ZV_METER); }
+	if (g_dyn_on[g] != v) { g_dyn_on[g] = v; inv_gid(g, ZV_METER); inv_dyn(3 /* DZ_HEAD | DZ_GRAPH */); }
 }
 static void set_led(int g, int v) {
 	if (g_led[g] != v) { g_led[g] = v; inv_gid(g, ZV_SCRIB); }
@@ -678,6 +752,10 @@ static void reset_meters(void) {
 	g_clip_shown[0] = g_clip_shown[1] = 0;
 	g_dyn_gr = 0.0f;
 	g_dyn_eng = 0;
+	g_dyn_key = NO_LEVEL;
+	g_dy_lo = g_dy_hi = NO_LEVEL;
+	g_kw_min = 1e9f;
+	g_kw_max = -1e9f;
 	g_meter_dirty = 0;
 	invalidate_all();
 }
@@ -697,6 +775,398 @@ static void reset_sends(void) {
 	g_dirty_pan = 0;
 }
 
+/* ---- output EQ (STD model) ------------------------------------------------
+ * The numbered EQ_1 .. EQ_27 tokens follow the order of the STD model in the WING remote
+ * protocols document: 1..4 = low gain, frequency, Q, type; then bands 1..6, three each
+ * (gain, frequency, Q); 23..26 = high gain, frequency, Q, type; 27 = tilt.
+ * With another EQ model the numbers mean something else: the panel then only offers
+ * ON, MODEL, MIX and the solo buttons. */
+#define EQ_NP    27
+#define EQ_MIXMAX 125.0                     /* MIX range 0 .. 125 % */
+/* Display only. The bell is drawn with the usual biquad (RBJ peaking filter) whose width is set by Q.
+ * The WING draws wider, more relaxed bells for the same Q: the Q used for drawing a PEQ band is the
+ * Q of the console times EQ_QDISP. 1.0 = textbook bell; smaller = wider bell. Adjust to taste. */
+#define EQ_QDISP  0.40
+#define EQ_YDB    20.0                      /* graph scale +/- dB */
+#define EQ_MIXB  0                          /* bit of the mix in the pending / drag masks */
+static const char *const EQ_MODELS[7] = {"STD", "SOUL", "E88", "E84", "F110", "PULSAR", "PIA"};
+static const char *const EQ_TYPES[13] = {"PEQ", "SHV", "CUT", "BW6", "BW12", "BS12", "LR12",
+		"BW18", "BW24", "BS24", "LR24", "BW48", "LR48"};
+static int g_eq_on = -1, g_eq_solo = -1; /* -1 unknown; solo: band solo ($SOLO; $SOLOBD is read-only, WING internal, unused) */
+static int g_eq_mdl = -1;                   /* index in EQ_MODELS, -1 unknown       */
+static float g_eq_mix;
+static int g_eq_mix_ok;
+static float g_eqv[EQ_NP + 1];              /* parameters, indexed 1..27 (not the two types) */
+static int g_eqv_ok[EQ_NP + 1];
+static int g_eqt[2] = {-1, -1};             /* low / high band type, index in EQ_TYPES */
+static int g_eq_loaded;                     /* the EQ of the current output was read */
+static int g_eq_reread;                     /* read it again at the next tick (model changed) */
+static int g_eq_band = 1;                   /* selected band 0 (L), 1..6, 7 (H)      */
+static unsigned g_eq_pend, g_eq_dragmask;   /* parameters to send / being dragged    */
+
+enum {EZ_HEAD = 1, EZ_GRAPH = 2, EZ_BANDS = 4, EZ_READ = 8};
+
+static void eq_zone_rect(int z, RECT *r) {
+	switch (z) {
+	case EZ_HEAD:  SetRect(r, EQ_X, EQ_Y, EQ_X + EQ_W, EQ_Y + EQ_HEAD_H); break;
+	case EZ_GRAPH: SetRect(r, EQ_GX, EQ_GY, EQ_GX + EQ_GW, EQ_GY + EQ_GH); break;
+	case EZ_BANDS: SetRect(r, EQ_BX, EQ_GY, EQ_BX + EQ_BANDW, EQ_GY + 8 * EQ_BPITCH + 44); break;
+	default:       SetRect(r, EQ_X, EQ_RY, EQ_X + EQ_W, EQ_RY + EQ_RH); break;
+	}
+}
+
+/* Repaint parts of the EQ panel (only while it is the view on screen). */
+static void inv_eq(int zones) {
+	RECT r;
+	int z;
+	if (g_view != VIEW_EQ || !g_wnd) return;
+	for (z = 1; z <= EZ_READ; z <<= 1)
+		if (zones & z) {
+			eq_zone_rect(z, &r);
+			InvalidateRect(g_wnd, &r, FALSE);
+		}
+}
+
+static int eq_std(void) {
+	return g_eq_mdl == 0;
+}
+
+static wtoken eq_tok(int k) {
+	return (wtoken) ((int) SRC[out_gid(g_out)].eq1 + k - 1);
+}
+
+static void set_eq_on(int v) {
+	if (g_eq_on != v) { g_eq_on = v; inv_eq(EZ_HEAD | EZ_GRAPH); }
+}
+static void set_eq_solo(int v) {
+	if (g_eq_solo != v) { g_eq_solo = v; inv_eq(EZ_BANDS); }
+}
+static void set_eq_mdl(int v) {
+	if (g_eq_mdl != v) { g_eq_mdl = v; inv_eq(EZ_HEAD | EZ_GRAPH | EZ_BANDS | EZ_READ); }
+}
+static void set_eq_mix(float v) {
+	if (g_eq_mix_ok && ((g_eq_mix < v + EPSIL) && (g_eq_mix > v - EPSIL))) return;
+	g_eq_mix = v;
+	g_eq_mix_ok = 1;
+	inv_eq(EZ_HEAD | EZ_GRAPH); /* the curve follows the mix */
+}
+static void set_eqp(int k, float v) {
+	if (g_eqv_ok[k] && ((g_eqv[k] < v + EPSIL) && (g_eqv[k] > v - EPSIL))) return;
+	g_eqv[k] = v;
+	g_eqv_ok[k] = 1;
+	inv_eq(EZ_GRAPH | EZ_READ | (k == EQ_NP ? EZ_HEAD : 0));
+}
+static void set_eqt(int side, int v) {
+	if (g_eqt[side] != v) { g_eqt[side] = v; inv_eq(EZ_GRAPH | EZ_BANDS | EZ_READ); }
+}
+
+static void eq_clear_params(void) {
+	int k;
+	for (k = 0; k <= EQ_NP; k++) { g_eqv_ok[k] = 0; g_eqv[k] = 0; }
+	g_eqt[0] = g_eqt[1] = -1;
+	g_eq_pend = g_eq_dragmask = 0;
+}
+
+/* Forget the EQ (new output, disconnecting). */
+static void reset_eq(void) {
+	eq_clear_params();
+	g_eq_on = g_eq_solo = g_eq_mdl = -1;
+	g_eq_mix = 0;
+	g_eq_mix_ok = 0;
+	g_eq_loaded = 0;
+	g_eq_reread = 0;
+	inv_eq(EZ_HEAD | EZ_GRAPH | EZ_BANDS | EZ_READ);
+}
+
+/* ---- reading and sending the output EQ ------------------------------------ */
+static int eq_type_from_str(const char *s) {
+	int k;
+	for (k = 0; k < 13; k++)
+		if (s && str_ieq(s, EQ_TYPES[k])) return k;
+	return -1;
+}
+
+static int eq_model_from_str(const char *s) {
+	int k;
+	for (k = 0; k < 7; k++)
+		if (s && str_ieq(s, EQ_MODELS[k])) return k;
+	return -1;
+}
+
+static void read_eq(void) {
+	int og = out_gid(g_out), v, k;
+	float f;
+	char buf[S_STRINGS];
+
+	g_eq_loaded = 1;
+	if (wGetTokenIntTimed(SRC[og].eq_on, &v, RESYNC_WAIT_US) == WSUCCESS) set_eq_on(v ? 1 : 0);
+	if (wGetTokenIntTimed(SRC[og].eq_solo, &v, RESYNC_WAIT_US) == WSUCCESS) set_eq_solo(v ? 1 : 0);
+	if (!(g_drag == DRAG_EQS && g_eq_dragmask & 1u)
+			&& wGetTokenFloatTimed(SRC[og].eq_mix, &f, RESYNC_WAIT_US) == WSUCCESS) set_eq_mix(f);
+	buf[0] = '\0';
+	if (wGetTokenStringTimed(SRC[og].eq_mdl, buf, RESYNC_WAIT_US) == WSUCCESS) set_eq_mdl(eq_model_from_str(buf));
+	if (!eq_std()) return;
+	for (k = 1; k <= EQ_NP; k++) {
+		if (k == 4 || k == 26) { /* band types are strings */
+			buf[0] = '\0';
+			if (wGetTokenStringTimed(eq_tok(k), buf, RESYNC_WAIT_US) == WSUCCESS) {
+				v = eq_type_from_str(buf);
+				if (v >= 0) set_eqt(k == 4 ? 0 : 1, v);
+			}
+		} else if (!(g_eq_dragmask & (1u << k))
+				&& wGetTokenFloatTimed(eq_tok(k), &f, RESYNC_WAIT_US) == WSUCCESS) {
+			set_eqp(k, f);
+		}
+	}
+}
+
+/* Send the parameters the mouse has changed (at most once per tick while dragging). */
+static void flush_eq(void) {
+	unsigned m = g_eq_pend;
+	int k;
+
+	g_eq_pend = 0;
+	if (!m || !g_connected) return;
+	for (k = 0; k <= EQ_NP; k++)
+		if (m & (1u << k)) {
+			if (k == EQ_MIXB) wSetTokenFloat(SRC[out_gid(g_out)].eq_mix, g_eq_mix);
+			else              wSetTokenFloat(eq_tok(k), g_eqv[k]);
+		}
+}
+
+/* ---- output dynamics: WING compressor (COMP) and expander (EXP) -----------------
+ * wapi gives names to the first parameters of the dynamics slot (ON, MDL, MIX, GAIN); the next
+ * ones are anonymous: DYN_1 .. DYN_9 are the parameters 3..11 of the COMP / EXP tables of the
+ * WING remote protocols document: 1 threshold, 2 ratio, 3 knee, 4 detector (PEAK / RMS), 5 attack,
+ * 6 hold, 7 release, 8 envelope (LIN / LOG), 9 auto. Other dynamics models are not editable here.
+ * The key (side chain) is described by DYNSC_*: type (OFF = FLAT, LP12, HP12, BP, NOTCH), frequency,
+ * Q, source and solo. */
+#define DY_COMP   13                       /* index of COMP, EXP in DY_MODELS */
+#define DY_EXP    14
+#define DY_MIXK   10                       /* indexes of the other values in g_dyv; 1..9 = DYN_1..9 */
+#define DY_GAINK  11
+#define DY_SCFK   12
+#define DY_SCQK   13
+#define DY_NK     13
+static const char *const DY_MODELS[32] = {
+	"GATE", "DUCK", "E88", "9000G", "D241G", "DS902", "DEQ", "DEQ2",
+	"WAVE", "PSE", "CMB", "RIDE", "WARM", "COMP", "EXP", "B160",
+	"B560", "D241C", "ECL33", "9000C", "SBUS", "RED3", "76LA", "LA",
+	"F670", "BLISS", "NSTR", "2250", "L100", "E88C", "LMT", "ONEC"
+};
+static const char *const DSC_SRCS[37] = {
+	"SELF", "BUS.1", "BUS.2", "BUS.3", "BUS.4", "BUS.5", "BUS.6", "BUS.7",
+	"BUS.8", "BUS.9", "BUS.10", "BUS.11", "BUS.12", "BUS.13", "BUS.14", "BUS.15",
+	"BUS.16", "MAIN.1", "MAIN.2", "MAIN.3", "MAIN.4", "MTX.1", "MTX.2", "MTX.3",
+	"MTX.4", "MTX.5", "MTX.6", "MTX.7", "MTX.8", "AUX.1", "AUX.2", "AUX.3",
+	"AUX.4", "AUX.5", "AUX.6", "AUX.7", "AUX.8"
+};
+static const char *const DSC_TYPES[5] = {"FLAT", "LP12", "HP12", "BP", "NOTCH"}; /* FLAT is sent as OFF */
+static const float DY_RATIOS[17] = {1.1f, 1.2f, 1.3f, 1.5f, 1.7f, 2.0f, 2.5f, 3.0f, 3.5f, 4.0f, 5.0f, 6.0f,
+		8.0f, 10.0f, 20.0f, 50.0f, 100.0f};
+
+static int g_dy_mdl = -1;                  /* index in DY_MODELS, -1 unknown */
+static float g_dyv[DY_NK + 1];
+static int g_dyv_ok[DY_NK + 1];
+static int g_dy_det = -1, g_dy_env = -1;   /* 0 PEAK / LIN, 1 RMS / LOG */
+static int g_dsc_type = -1, g_dsc_src = -1, g_dsc_solo = -1;
+static int g_dy_loaded, g_dy_reread;
+static unsigned g_dy_pend, g_dy_dragmask;  /* values to send / being dragged, bit k = g_dyv[k] */
+
+enum {DZ_HEAD = 1, DZ_GRAPH = 2, DZ_ENV = 4, DZ_BTN = 8, DZ_READ = 16};
+
+/* geometry */
+#define DY_HEAD_H  84
+#define DY_BY      (EQ_Y + DY_HEAD_H + 6)       /* top of the body */
+#define DY_BH      (EQ_RY - 8 - DY_BY)
+#define DY_GW      400                          /* curve panel width */
+#define DY_PX0     (EQ_X + 42)                  /* plot area of the curve */
+#define DY_PX1     (EQ_X + DY_GW - 32)
+#define DY_PY0     (DY_BY + 10)
+#define DY_PY1     (DY_BY + DY_BH - 16)
+#define DY_EX      (EQ_X + DY_GW + 8)           /* envelope panel */
+#define DY_EW      (EQ_W - DY_GW - 8)
+#define DY_ENVH    196
+
+static void dy_zone_rect(int z, RECT *r) {
+	switch (z) {
+	case DZ_HEAD:  SetRect(r, EQ_X, EQ_Y, EQ_X + EQ_W, EQ_Y + DY_HEAD_H); break;
+	case DZ_GRAPH: SetRect(r, EQ_X, DY_BY, EQ_X + DY_GW, DY_BY + DY_BH); break;
+	case DZ_ENV:   SetRect(r, DY_EX, DY_BY, DY_EX + DY_EW, DY_BY + 34 + DY_ENVH); break;
+	case DZ_BTN:   SetRect(r, DY_EX, DY_BY + 34 + DY_ENVH + 8, DY_EX + DY_EW, DY_BY + DY_BH); break;
+	default:       SetRect(r, EQ_X, EQ_RY, EQ_X + EQ_W, EQ_RY + EQ_RH); break;
+	}
+}
+
+static void inv_dyn(int zones) {
+	RECT r;
+	int z;
+	if (g_view != VIEW_DYN || !g_wnd) return;
+	for (z = 1; z <= DZ_READ; z <<= 1)
+		if (zones & z) {
+			dy_zone_rect(z, &r);
+			InvalidateRect(g_wnd, &r, FALSE);
+		}
+}
+
+static int dy_comp(void) {
+	return g_dy_mdl == DY_COMP || g_dy_mdl == DY_EXP;
+}
+
+static int dy_is_exp(void) {
+	return g_dy_mdl == DY_EXP;
+}
+
+static wtoken dy_tok(int k) {
+	return (wtoken) ((int) SRC[out_gid(g_out)].dyn1 + k - 1);
+}
+
+static void set_dy_mdl(int v) {
+	if (g_dy_mdl != v) { g_dy_mdl = v; inv_dyn(DZ_HEAD | DZ_GRAPH | DZ_ENV | DZ_BTN | DZ_READ); }
+}
+
+static void set_dyp(int k, float v) {
+	int z;
+	if (g_dyv_ok[k] && ((g_dyv[k] < v + EPSIL) && (g_dyv[k] > v - EPSIL))) return;
+	g_dyv[k] = v;
+	g_dyv_ok[k] = 1;
+	switch (k) {
+	case 1: case 2: case 3: z = DZ_GRAPH | DZ_READ; break;
+	case 5: case 6: case 7: z = DZ_ENV | DZ_READ; break;
+	case 9:                 z = DZ_ENV | DZ_BTN; break;
+	case DY_MIXK: case DY_GAINK: z = DZ_HEAD | DZ_GRAPH; break;
+	default:                z = DZ_HEAD; break;
+	}
+	inv_dyn(z);
+}
+
+static void set_dy_det(int v) {
+	if (g_dy_det != v) { g_dy_det = v; inv_dyn(DZ_BTN); }
+}
+static void set_dy_env(int v) {
+	if (g_dy_env != v) { g_dy_env = v; inv_dyn(DZ_BTN); }
+}
+static void set_dsc_type(int v) {
+	if (g_dsc_type != v) { g_dsc_type = v; inv_dyn(DZ_HEAD); }
+}
+static void set_dsc_src(int v) {
+	if (g_dsc_src != v) { g_dsc_src = v; inv_dyn(DZ_HEAD); }
+}
+static void set_dsc_solo(int v) {
+	if (g_dsc_solo != v) { g_dsc_solo = v; inv_dyn(DZ_HEAD); }
+}
+
+static void dy_clear_params(void) {
+	int k;
+	for (k = 0; k <= DY_NK; k++) { g_dyv_ok[k] = 0; g_dyv[k] = 0; }
+	g_dy_det = g_dy_env = -1;
+	g_dy_pend = g_dy_dragmask = 0;
+}
+
+static void reset_dyn(void) {
+	dy_clear_params();
+	g_dy_mdl = g_dsc_type = g_dsc_src = g_dsc_solo = -1;
+	g_dy_loaded = 0;
+	g_dy_reread = 0;
+	inv_dyn(DZ_HEAD | DZ_GRAPH | DZ_ENV | DZ_BTN | DZ_READ);
+}
+
+static int name_index(const char *const *tab, int n, const char *s) {
+	int k;
+	for (k = 0; k < n; k++)
+		if (s && str_ieq(s, tab[k])) return k;
+	return -1;
+}
+
+static int dy_model_from_str(const char *s) {
+	return name_index(DY_MODELS, 32, s);
+}
+
+static int dsc_type_from_str(const char *s) {
+	if (s && str_ieq(s, "OFF")) return 0;
+	return name_index(DSC_TYPES, 5, s);
+}
+
+/* knee and auto are integers on the console; depending on the token table of wapi they may be typed as
+ * floats: read and write them with the type wapi gives to the token. */
+static int dy_get_num(wtoken t, float *f) {
+	int v;
+	if (wGetType(t) == F32) return wGetTokenFloatTimed(t, f, RESYNC_WAIT_US) == WSUCCESS;
+	if (wGetTokenIntTimed(t, &v, RESYNC_WAIT_US) != WSUCCESS) return 0;
+	*f = (float) v;
+	return 1;
+}
+
+static void dy_set_num(wtoken t, float f) {
+	if (wGetType(t) == F32) wSetTokenFloat(t, f);
+	else                    wSetTokenInt(t, (int) (f + 0.5f));
+}
+
+/* Read the dynamics of the current output (and its key). */
+static void read_dyn(void) {
+	int k, v;
+	float f;
+	char buf[S_STRINGS];
+	const Src *o = &SRC[out_gid(g_out)];
+
+	g_dy_loaded = 1;
+	buf[0] = '\0';
+	if (wGetTokenStringTimed(o->dyn_mdl, buf, RESYNC_WAIT_US) == WSUCCESS) set_dy_mdl(dy_model_from_str(buf));
+	buf[0] = '\0';
+	if (wGetTokenStringTimed(o->dsc_type, buf, RESYNC_WAIT_US) == WSUCCESS) {
+		v = dsc_type_from_str(buf);
+		if (v >= 0) set_dsc_type(v);
+	}
+	buf[0] = '\0';
+	if (wGetTokenStringTimed(o->dsc_src, buf, RESYNC_WAIT_US) == WSUCCESS) {
+		v = name_index(DSC_SRCS, 37, buf);
+		if (v >= 0) set_dsc_src(v);
+	}
+	if (wGetTokenIntTimed(o->dsc_solo, &v, RESYNC_WAIT_US) == WSUCCESS) set_dsc_solo(v ? 1 : 0);
+	if (!(g_dy_dragmask & (1u << DY_SCFK)) && wGetTokenFloatTimed(o->dsc_f, &f, RESYNC_WAIT_US) == WSUCCESS)
+		set_dyp(DY_SCFK, f);
+	if (!(g_dy_dragmask & (1u << DY_SCQK)) && wGetTokenFloatTimed(o->dsc_q, &f, RESYNC_WAIT_US) == WSUCCESS)
+		set_dyp(DY_SCQK, f);
+	if (!dy_comp()) return;
+	if (!(g_dy_dragmask & (1u << DY_MIXK)) && wGetTokenFloatTimed(o->dyn_mix, &f, RESYNC_WAIT_US) == WSUCCESS)
+		set_dyp(DY_MIXK, f);
+	if (!(g_dy_dragmask & (1u << DY_GAINK)) && wGetTokenFloatTimed(o->dyn_gain, &f, RESYNC_WAIT_US) == WSUCCESS)
+		set_dyp(DY_GAINK, f);
+	for (k = 1; k <= 9; k++) {
+		if (k == 4 || k == 8) { /* detector, envelope: strings */
+			buf[0] = '\0';
+			if (wGetTokenStringTimed(dy_tok(k), buf, RESYNC_WAIT_US) == WSUCCESS) {
+				v = str_ieq(buf, k == 4 ? "RMS" : "LOG") ? 1 : 0;
+				if (k == 4) set_dy_det(v);
+				else        set_dy_env(v);
+			}
+		} else if (k == 3 || k == 9) { /* knee, auto: integers */
+			if (dy_get_num(dy_tok(k), &f)) set_dyp(k, f);
+		} else if (!(g_dy_dragmask & (1u << k)) && wGetTokenFloatTimed(dy_tok(k), &f, RESYNC_WAIT_US) == WSUCCESS) {
+			set_dyp(k, f);
+		}
+	}
+}
+
+/* Send the values the mouse has changed (at most once per tick while dragging). */
+static void flush_dyn(void) {
+	unsigned m = g_dy_pend;
+	const Src *o = &SRC[out_gid(g_out)];
+	int k;
+
+	g_dy_pend = 0;
+	if (!m || !g_connected) return;
+	for (k = 1; k <= DY_NK; k++) {
+		if (!(m & (1u << k))) continue;
+		if (k == 3 || k == 9)    dy_set_num(dy_tok(k), g_dyv[k]);
+		else if (k <= 9)         wSetTokenFloat(dy_tok(k), g_dyv[k]);
+		else if (k == DY_MIXK)   wSetTokenFloat(o->dyn_mix, g_dyv[k]);
+		else if (k == DY_GAINK)  wSetTokenFloat(o->dyn_gain, g_dyv[k]);
+		else if (k == DY_SCFK)   wSetTokenFloat(o->dsc_f, g_dyv[k]);
+		else                     wSetTokenFloat(o->dsc_q, g_dyv[k]);
+	}
+}
+
 /* Forget everything known about the console. */
 static void reset_data(void) {
 	int g;
@@ -711,6 +1181,8 @@ static void reset_data(void) {
 	g_dirty_any = 0;
 	reset_sends();
 	reset_meters();
+	reset_eq();
+	reset_dyn();
 }
 
 /* ---- which sources are shown ---------------------------------------------- */
@@ -766,6 +1238,20 @@ static void build_token_table(void) {
 	tt_add(&n, SRC[og].dcol, og, F_COL);
 	tt_add(&n, SRC[og].led, og, F_LED);
 	tt_add(&n, SRC[og].col, og, F_CCOL);
+	tt_add(&n, SRC[og].eq_on, og, F_EQON);
+	tt_add(&n, SRC[og].eq_mdl, og, F_EQMDL);
+	tt_add(&n, SRC[og].eq_mix, og, F_EQMIX);
+	tt_add(&n, SRC[og].eq_solo, og, F_EQSOLO);
+	for (s = 1; s <= EQ_NP; s++) tt_add(&n, eq_tok(s), s, F_EQP);
+	tt_add(&n, SRC[og].dyn_mdl, og, F_DYMDL);
+	tt_add(&n, SRC[og].dyn_mix, og, F_DYMIX);
+	tt_add(&n, SRC[og].dyn_gain, og, F_DYGAIN);
+	for (s = 1; s <= 9; s++) tt_add(&n, dy_tok(s), s, F_DYP);
+	tt_add(&n, SRC[og].dsc_type, 0, F_DSC);
+	tt_add(&n, SRC[og].dsc_f, 1, F_DSC);
+	tt_add(&n, SRC[og].dsc_q, 2, F_DSC);
+	tt_add(&n, SRC[og].dsc_src, 3, F_DSC);
+	tt_add(&n, SRC[og].dsc_solo, 4, F_DSC);
 	for (s = 0; s < NSRC_IN; s++) {
 		if (!send_tokens(s, g_out, &t)) continue;
 		tt_add(&n, t.on, s, F_SON);
@@ -863,10 +1349,23 @@ static void read_visible(void) {
 	int i, s;
 	DWORD now = GetTickCount();
 
+	if (PANEL_VIEW()) return; /* no source strip on screen */
+
 	for (i = 0; i < g_nvis; i++) {
 		s = g_vis[i];
 		read_scribble(s);
 		if (g_sk_at[s] == 0 || now - g_sk_at[s] > STALE_MS) read_send(s);
+	}
+}
+
+/* Read what the view on screen shows (the sources, the EQ or the dynamics of the output). */
+static void read_view(void) {
+	if (g_view == VIEW_EQ) {
+		if (!g_eq_loaded) read_eq();
+	} else if (g_view == VIEW_DYN) {
+		if (!g_dy_loaded) read_dyn();
+	} else {
+		read_visible();
 	}
 }
 
@@ -927,7 +1426,7 @@ static void parse_meters(const unsigned char *buf, int len) {
 	int id, k, de, changed = 0;
 	DWORD now = GetTickCount();
 	const unsigned char *d = buf + 4;
-	float v[2], dg, nd;
+	float v[2], dg, nd, kv;
 
 	if (len < METER_REC) return;
 	id = (buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3];
@@ -951,8 +1450,24 @@ static void parse_meters(const unsigned char *buf, int len) {
 	nd = dg < 100.0f ? dg : 0.0f;
 	de = be16(d + 18) == 1;
 	if (gr_px(nd, 18.0f) != gr_px(g_dyn_gr, 18.0f) || gr_lit(nd) != gr_lit(g_dyn_gr) || de != g_dyn_eng) changed = 1;
+	if ((int) (nd * 0.5f) != (int) (g_dyn_gr * 0.5f)) g_dy_dirty = 1; /* LED rows of the DYN panel */
 	g_dyn_gr = nd;
 	g_dyn_eng = de;
+	kv = (float) be16(d + 14) / 256.0f; /* the level the dynamics works on */
+	g_dyn_key = kv;
+	if (kv > NO_LEVEL + 1.0f) { /* collect the range of the key level, published every 150 ms */
+		if (DY_KEY_CAL(kv) < g_kw_min) g_kw_min = DY_KEY_CAL(kv);
+		if (DY_KEY_CAL(kv) > g_kw_max) g_kw_max = DY_KEY_CAL(kv);
+	}
+	if (now - g_kw_t >= 150) {
+		float lo = g_kw_max > -1e8f ? g_kw_min : NO_LEVEL, hi = g_kw_max > -1e8f ? g_kw_max : NO_LEVEL;
+		g_kw_t = now;
+		if ((int) lo != (int) g_dy_lo || (int) hi != (int) g_dy_hi) g_dy_dirty = 1;
+		g_dy_lo = lo;
+		g_dy_hi = hi;
+		g_kw_min = 1e9f;
+		g_kw_max = -1e9f;
+	}
 	if (changed) g_meter_dirty = 1;
 }
 
@@ -960,7 +1475,15 @@ static void parse_meters(const unsigned char *buf, int len) {
 static void flush_meter_paint(void) {
 	DWORD now = GetTickCount();
 
-	if (!g_meter_dirty || now - g_meter_paint_t < METER_PAINT_MS) return;
+	if ((!g_meter_dirty && !g_dy_dirty) || now - g_meter_paint_t < METER_PAINT_MS) return;
+	if (g_dy_dirty) {
+		g_dy_dirty = 0;
+		inv_dyn(2 /* DZ_GRAPH */);
+	}
+	if (!g_meter_dirty) {
+		g_meter_paint_t = now;
+		return;
+	}
 	invalidate_zone_i(IDX_OUT, ZV_METER);
 	g_meter_dirty = 0;
 	g_meter_paint_t = now;
@@ -1007,7 +1530,7 @@ static void do_connect(void) {
 		g_meter_port_ok = 1;
 		if (eval_meters_bits()) start_meter_thread();
 		read_output();
-		read_visible();
+		read_view();
 		set_status("Connected.");
 	} else {
 		set_status("Meters port access refused, try reconnecting.");
@@ -1060,6 +1583,63 @@ static void handle_event(const wTV *e) {
 	case F_MUTE:  set_mute(s, ev_int(e) ? 1 : 0); break;
 	case F_FDR:   if (!(g_drag == DRAG_FDR && g_drag_idx == IDX_OUT)) set_fdr(s, ev_float(e)); break;
 	case F_DYN:   set_dyn_on(s, ev_int(e) ? 1 : 0); break;
+	case F_EQON:  set_eq_on(ev_int(e) ? 1 : 0); break;
+	case F_EQSOLO:   set_eq_solo(ev_int(e) ? 1 : 0); break;
+	case F_EQMIX: if (!(g_drag == DRAG_EQS && (g_eq_dragmask & 1u))) set_eq_mix(ev_float(e)); break;
+	case F_EQMDL:
+		if (e->type == S32 && e->d.sdata) {
+			v = eq_model_from_str(e->d.sdata);
+			if (v != g_eq_mdl) {
+				eq_clear_params(); /* the numbered parameters mean something else with another model */
+				set_eq_mdl(v);
+				g_eq_reread = 1;
+			}
+		}
+		break;
+	case F_EQP:
+		if (!eq_std()) break;
+		if (s == 4 || s == 26) {
+			if (e->type == S32 && e->d.sdata && (v = eq_type_from_str(e->d.sdata)) >= 0) set_eqt(s == 4 ? 0 : 1, v);
+		} else if (!(g_eq_dragmask & (1u << s))) {
+			set_eqp(s, ev_float(e));
+		}
+		break;
+	case F_DYMDL:
+		if (e->type == S32 && e->d.sdata) {
+			v = dy_model_from_str(e->d.sdata);
+			if (v != g_dy_mdl) {
+				dy_clear_params();
+				set_dy_mdl(v);
+				g_dy_reread = 1;
+			}
+		}
+		break;
+	case F_DYMIX:  if (!(g_dy_dragmask & (1u << DY_MIXK)))  set_dyp(DY_MIXK, ev_float(e)); break;
+	case F_DYGAIN: if (!(g_dy_dragmask & (1u << DY_GAINK))) set_dyp(DY_GAINK, ev_float(e)); break;
+	case F_DYP:
+		if (!dy_comp()) break;
+		if (s == 4 || s == 8) {
+			if (e->type == S32 && e->d.sdata) {
+				v = str_ieq(e->d.sdata, s == 4 ? "RMS" : "LOG") ? 1 : 0;
+				if (s == 4) set_dy_det(v);
+				else        set_dy_env(v);
+			}
+		} else if (!(g_dy_dragmask & (1u << s))) {
+			set_dyp(s, ev_float(e));
+		}
+		break;
+	case F_DSC:
+		if (s == 0 || s == 3) {
+			if (e->type == S32 && e->d.sdata) {
+				v = (s == 0) ? dsc_type_from_str(e->d.sdata) : name_index(DSC_SRCS, 37, e->d.sdata);
+				if (v >= 0) { if (s == 0) set_dsc_type(v); else set_dsc_src(v); }
+			}
+		} else if (s == 4) {
+			set_dsc_solo(ev_int(e) ? 1 : 0);
+		} else if (!(g_dy_dragmask & (1u << (s == 1 ? DY_SCFK : DY_SCQK)))) {
+			set_dyp(s == 1 ? DY_SCFK : DY_SCQK, ev_float(e));
+		}
+		break;
 	default: break;
 	}
 }
@@ -1082,6 +1662,18 @@ static void pump_events(void) {
 	int n, k, g, i;
 
 	flush_drag();
+	flush_eq();
+	if (g_eq_reread) {
+		g_eq_reread = 0;
+		if (g_view == VIEW_EQ) read_eq();
+		else                   g_eq_loaded = 0;
+	}
+	flush_dyn();
+	if (g_dy_reread) {
+		g_dy_reread = 0;
+		if (g_view == VIEW_DYN) read_dyn();
+		else                    g_dy_loaded = 0;
+	}
 	if ((n = wGetParsedEventsTimed(g_tv, MAX_EVENTS, EVENT_WAIT_US)) > 0) {
 		for (k = 0; k < n; k++) {
 			handle_event(&g_tv[k]);
@@ -1107,6 +1699,8 @@ static void pump_events(void) {
 			for (g = 0; g < NSRC; g++) g_name_ok[g] = 0;
 			read_output();
 			read_visible();
+			g_eq_reread = 1;
+			g_dy_reread = 1;
 			set_status("Connected.");
 		}
 	}
@@ -1262,13 +1856,21 @@ static void drag_knob(int y) {
 	set_span(g_vis[g_drag_idx], p);
 }
 
+static void eq_click(int x, int y);
+static void eq_dblclick(int x, int y);
+static void eq_wheel(int x, int y, int delta);
+static void eq_drag(int x, int y);
+static void dyn_click(int x, int y);
+static void dyn_dblclick(int x, int y);
+static void dy_drag(int x, int y);
+
 /* ---- mouse hit-testing --------------------------------------------------- */
 enum {Z_NONE, Z_ON, Z_PRE, Z_KNOB, Z_PMODE, Z_FDR, Z_OMUTE, Z_ODYN};
 
 static int hit(int x, int y, int *zone) {
 	int n, i;
 	*zone = Z_NONE;
-	for (n = 0; n <= g_nvis; n++) {
+	for (n = (PANEL_VIEW() ? g_nvis : 0); n <= g_nvis; n++) {
 		int sx, bx;
 		i = (n == g_nvis) ? IDX_OUT : n;
 		sx = strip_x(i);
@@ -1295,6 +1897,11 @@ static void click(int x, int y) {
 
 	SetFocus(g_wnd);
 	if (!g_connected) return;
+	if (PANEL_VIEW() && x < EQ_X + EQ_W + OUT_GAP / 2) {
+		if (g_view == VIEW_DYN) dyn_click(x, y);
+		else                    eq_click(x, y);
+		return;
+	}
 	i = hit(x, y, &zone);
 	if (i < 0) return;
 
@@ -1339,6 +1946,11 @@ static void dblclick(int x, int y) {
 	int zone, i;
 
 	if (!g_connected) return;
+	if (PANEL_VIEW() && x < EQ_X + EQ_W + OUT_GAP / 2) {
+		if (g_view == VIEW_DYN) dyn_dblclick(x, y);
+		else                    eq_dblclick(x, y);
+		return;
+	}
 	i = hit(x, y, &zone);
 	if (i < 0) return;
 	if (zone == Z_FDR)       send_fader(i, 0.0);
@@ -1349,6 +1961,10 @@ static void dblclick(int x, int y) {
 static void end_drag(void) {
 	if (g_drag != DRAG_NONE) {
 		flush_drag();
+		flush_eq();
+		g_eq_dragmask = 0;
+		flush_dyn();
+		g_dy_dragmask = 0;
 		g_drag = DRAG_NONE;
 		g_drag_idx = -1;
 		if (GetCapture() == g_wnd) ReleaseCapture();
@@ -1378,13 +1994,15 @@ static void set_output(int o) {
 	g_out = o;
 	if (g_outcb) SendMessage(g_outcb, CB_SETCURSEL, (WPARAM) o, 0);
 	reset_sends();
+	reset_eq();
+	reset_dyn();
 	build_token_table();
 	pick_valid_bank();
 	update_bank_buttons();
 	refresh_view();
 	if (g_connected) {
 		read_output();
-		read_visible();
+		read_view();
 		if (g_meter_port_ok && !eval_meters_bits()) set_status("Meters error, try reconnecting.");
 	}
 	RedrawWindow(g_wnd, NULL, NULL, RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW | RDW_ALLCHILDREN);
@@ -1709,6 +2327,1214 @@ static int rect_hits(const RECT *a, int x, int y, int w, int h) {
 	return a->left < x + w && a->right > x && a->top < y + h && a->bottom > y;
 }
 
+/* ---- EQ panel (OUTPUT view) ------------------------------------------------ */
+#define EQ_PI 3.14159265358979
+static const char *const BAND_LBL[8] = {"L", "1", "2", "3", "4", "5", "6", "H"};
+enum {SL_GAIN, SL_Q, SL_FREQ, SL_MIX, SL_TILT};
+enum {EH_NONE, EH_ON, EH_MODEL, EH_SLIDER, EH_BAND, EH_BSOLO, EH_TYPE, EH_HANDLE};
+static HPEN g_pen_curve, g_pen_curve_off, g_pen_hdl;
+static int g_eq_slider;                     /* slider being dragged */
+
+/* parameter index (gain) of band b; frequency is +1, Q is +2 */
+static int band_g(int b) {
+	return b == 0 ? 1 : b == 7 ? 23 : 5 + 3 * (b - 1);
+}
+
+static void eq_frange(int b, double *lo, double *hi) {
+	*lo = (b == 7) ? 50.0 : 20.0;
+	*hi = (b == 0) ? 2000.0 : 20000.0;
+}
+
+static int eq_btype(int b) {
+	return b == 0 ? g_eqt[0] : b == 7 ? g_eqt[1] : 0;
+}
+
+/* PEQ and SHV bands have a gain; the CUT / BW / BS / LR types do not */
+static int eq_has_gain(int b) {
+	return eq_btype(b) < 2;
+}
+
+static double qz(double v, double step) {
+	return (int) (v / step + (v >= 0 ? 0.5 : -0.5)) * step;
+}
+
+static int eq_fx(double f) {
+	if (f < 20.0) f = 20.0;
+	if (f > 20000.0) f = 20000.0;
+	return EQ_PX0 + (int) (log(f / 20.0) / log(1000.0) * (EQ_PX1 - EQ_PX0) + 0.5);
+}
+
+static double eq_xf(int x) {
+	double t = (double) (x - EQ_PX0) / (EQ_PX1 - EQ_PX0);
+	if (t < 0.0) t = 0.0;
+	if (t > 1.0) t = 1.0;
+	return 20.0 * pow(1000.0, t);
+}
+
+#define EQ_PMID   ((EQ_PY0 + EQ_PY1) / 2)
+#define EQ_PHALF  ((EQ_PY1 - EQ_PY0) / 2 - 8)
+static int eq_gy(double g) {
+	return EQ_PMID - (int) (g / EQ_YDB * EQ_PHALF + (g >= 0 ? 0.5 : -0.5));
+}
+
+static double eq_yg(int y) {
+	return (double) (EQ_PMID - y) / EQ_PHALF * EQ_YDB;
+}
+
+static void fmt_freq(double f, char *b, size_t n) {
+	if (f >= 1000.0) {
+		int k = (int) (f / 1000.0), r = (int) ((f - k * 1000.0) / 10.0 + 0.5);
+		if (r >= 100) { k++; r = 0; }
+		snprintf(b, n, "%dk%02d Hz", k, r);
+	} else {
+		snprintf(b, n, "%.1f Hz", f);
+	}
+}
+
+/* ---- frequency response (display only: RBJ biquads at 48 kHz; the CUT types as
+ * Butterworth / Linkwitz-Riley magnitudes, Bessel taken as Butterworth) ------- */
+typedef struct {
+	int kind;                       /* 0 none, 1 biquad, 2 cut */
+	double b0, b1, b2, a0, a1, a2;
+	double fc;
+	int n, lr, hp;
+} EqBand;
+
+static void eq_prepare(EqBand *bd) {
+	/* CUT .. LR48: order (n) and whether it is a Linkwitz-Riley (squared Butterworth of half the order) */
+	static const int cut_n[13]  = {0, 0, 2, 1, 2, 2, 1, 3, 4, 4, 2, 8, 4};
+	static const int cut_lr[13] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1};
+	int b;
+
+	for (b = 0; b < 8; b++) {
+		int gi = band_g(b), ty = eq_btype(b);
+		double g = g_eqv[gi], f = g_eqv[gi + 1], q = g_eqv[gi + 2], A, w0, cw, sw, al, sq;
+		EqBand *e = &bd[b];
+
+		memset(e, 0, sizeof *e);
+		if (!g_eqv_ok[gi + 1] || f < 1.0) continue;
+		if (!g_eqv_ok[gi + 2] || q < 0.1) q = 1.0;
+		if (ty >= 2) {
+			e->kind = 2;
+			e->fc = f;
+			e->n = cut_n[ty];
+			e->lr = cut_lr[ty];
+			e->hp = (b == 0);
+			continue;
+		}
+		if (!g_eqv_ok[gi] || fabs(g) < 0.005) continue;
+		A = pow(10.0, g / 40.0);
+		w0 = 2.0 * EQ_PI * f / 48000.0;
+		cw = cos(w0);
+		sw = sin(w0);
+		if (ty == 0) q *= EQ_QDISP; /* bells: display width calibration, see EQ_QDISP */
+		al = sw / (2.0 * q);
+		e->kind = 1;
+		if (ty == 1 && b == 0) {        /* low shelf */
+			sq = 2.0 * sqrt(A) * al;
+			e->b0 = A * ((A + 1) - (A - 1) * cw + sq);
+			e->b1 = 2 * A * ((A - 1) - (A + 1) * cw);
+			e->b2 = A * ((A + 1) - (A - 1) * cw - sq);
+			e->a0 = (A + 1) + (A - 1) * cw + sq;
+			e->a1 = -2 * ((A - 1) + (A + 1) * cw);
+			e->a2 = (A + 1) + (A - 1) * cw - sq;
+		} else if (ty == 1) {           /* high shelf */
+			sq = 2.0 * sqrt(A) * al;
+			e->b0 = A * ((A + 1) + (A - 1) * cw + sq);
+			e->b1 = -2 * A * ((A - 1) + (A + 1) * cw);
+			e->b2 = A * ((A + 1) + (A - 1) * cw - sq);
+			e->a0 = (A + 1) - (A - 1) * cw + sq;
+			e->a1 = 2 * ((A - 1) - (A + 1) * cw);
+			e->a2 = (A + 1) - (A - 1) * cw - sq;
+		} else {                        /* peaking */
+			e->b0 = 1 + al * A;
+			e->b1 = -2 * cw;
+			e->b2 = 1 - al * A;
+			e->a0 = 1 + al / A;
+			e->a1 = -2 * cw;
+			e->a2 = 1 - al / A;
+		}
+	}
+}
+
+/* Response in dB at f (Hz) of all the bands, plus the tilt. */
+static double eq_eval_db(const EqBand *bd, double f, double tilt) {
+	double w = 2.0 * EQ_PI * f / 48000.0, cw = cos(w), c2 = cos(2.0 * w), db = 0.0;
+	int b;
+
+	for (b = 0; b < 8; b++) {
+		const EqBand *e = &bd[b];
+		if (e->kind == 1) {
+			double nu = e->b0 * e->b0 + e->b1 * e->b1 + e->b2 * e->b2 + 2 * (e->b0 * e->b1 + e->b1 * e->b2) * cw
+					+ 2 * e->b0 * e->b2 * c2;
+			double de = e->a0 * e->a0 + e->a1 * e->a1 + e->a2 * e->a2 + 2 * (e->a0 * e->a1 + e->a1 * e->a2) * cw
+					+ 2 * e->a0 * e->a2 * c2;
+			if (nu > 0 && de > 0) db += 10.0 * log10(nu / de);
+		} else if (e->kind == 2) {
+			double x = e->hp ? e->fc / f : f / e->fc;
+			double m2 = 1.0 / (1.0 + pow(x, 2.0 * e->n));
+			if (e->lr) m2 *= m2;
+			db += 10.0 * log10(m2);
+		}
+	}
+	return db + tilt * tanh(1.2 * log10(f / 1000.0)); /* tilt: approximation */
+}
+
+/* ---- geometry of the controls ---------------------------------------------- */
+static void eq_slider_rect(int w, RECT *r) {
+	switch (w) {
+	case SL_GAIN: SetRect(r, EQ_X + 104, EQ_RY, EQ_X + 274, EQ_RY + EQ_RH); break;
+	case SL_Q:    SetRect(r, EQ_X + 340, EQ_RY, EQ_X + 510, EQ_RY + EQ_RH); break;
+	case SL_FREQ: SetRect(r, EQ_X + 576, EQ_RY, EQ_X + 756, EQ_RY + EQ_RH); break;
+	case SL_MIX:  SetRect(r, EQ_X + 382, EQ_Y + 2, EQ_X + 507, EQ_Y + EQ_HEAD_H - 2); break;
+	default:      SetRect(r, EQ_X + 586, EQ_Y + 2, EQ_X + 766, EQ_Y + EQ_HEAD_H - 2); break;
+	}
+}
+
+/* shelves have no Q control */
+static int eq_has_q(int b) {
+	return eq_btype(b) != 1;
+}
+
+static void eq_band_rect(int b, RECT *r) {
+	SetRect(r, EQ_BX, EQ_GY + b * EQ_BPITCH, EQ_BX + EQ_BANDW, EQ_GY + b * EQ_BPITCH + EQ_BH);
+}
+
+static void eq_bsolo_rect(RECT *r) {
+	SetRect(r, EQ_BX, EQ_GY + 8 * EQ_BPITCH + 6, EQ_BX + EQ_BANDW, EQ_GY + 8 * EQ_BPITCH + 40);
+}
+
+static void eq_type_rect(RECT *r) {
+	SetRect(r, EQ_X, EQ_RY + 16, EQ_X + 92, EQ_RY + 46);
+}
+
+static void eq_head_rects(RECT *on, RECT *mdl) {
+	SetRect(on, EQ_X, EQ_Y + 4, EQ_X + 70, EQ_Y + 36);
+	SetRect(mdl, EQ_X + 82, EQ_Y + 2, EQ_X + 312, EQ_Y + 38);
+}
+
+/* ---- drawing --------------------------------------------------------------- */
+static void eq_draw_slider(HDC dc, const RECT *r, const char *label, const char *val, COLORREF vc, double frac,
+		int centered, int enabled) {
+	int w = r->right - r->left, by = r->bottom - 12, pos;
+	COLORREF fc = enabled ? vc : RGB(110, 110, 112);
+
+	if (frac < 0.0) frac = 0.0;
+	if (frac > 1.0) frac = 1.0;
+	pos = r->left + (int) (frac * w + 0.5);
+	text(dc, g_small, RGB(175, 175, 180), r->left, r->top, w / 2, 18, DT_LEFT | DT_VCENTER, label);
+	text(dc, g_bold, enabled ? vc : RGB(110, 110, 112), r->left + w / 2, r->top - 2, w - w / 2, 22,
+			DT_RIGHT | DT_VCENTER, val);
+	fill_rect(dc, r->left, by, w, 4, RGB(72, 72, 76));
+	if (centered) {
+		int mid = r->left + w / 2;
+		fill_rect(dc, pos < mid ? pos : mid, by, pos < mid ? mid - pos : pos - mid, 4, fc);
+	} else {
+		fill_rect(dc, r->left, by, pos - r->left, 4, fc);
+	}
+	fill_rect(dc, pos - 1, by - 4, 3, 12, enabled ? RGB(255, 255, 255) : RGB(140, 140, 142));
+}
+
+static void draw_eq_head(HDC dc) {
+	RECT on, mdl, r;
+	char buf[48];
+	int k, std = eq_std();
+
+	eq_head_rects(&on, &mdl);
+	fill_rect(dc, EQ_X, EQ_Y, EQ_W, EQ_HEAD_H, C_EQBG);
+	button(dc, on.left, on.top, on.right - on.left, on.bottom - on.top, g_eq_on == 1 ? C_SOLO : C_DARK,
+			g_eq_on == 1 ? RGB(0, 0, 0) : RGB(255, 255, 255), "ON");
+
+	fill_rect(dc, mdl.left, mdl.top, mdl.right - mdl.left, mdl.bottom - mdl.top, RGB(48, 48, 52));
+	text(dc, g_small, RGB(175, 175, 180), mdl.left + 10, mdl.top + 2, 120, 14, DT_LEFT, "EQ MODEL");
+	text(dc, g_bold, RGB(255, 255, 255), mdl.left + 10, mdl.top + 15, 170, 20, DT_LEFT | DT_VCENTER,
+			g_eq_mdl >= 0 ? EQ_MODELS[g_eq_mdl] : "--");
+	for (k = 0; k < 5; k++) /* little triangle */
+		fill_rect(dc, mdl.right - 26 + k, mdl.top + 14 + k, 13 - 2 * k, 1, RGB(200, 200, 205));
+
+	eq_slider_rect(SL_MIX, &r);
+	snprintf(buf, sizeof buf, g_eq_mix_ok ? "%.0f %%" : "--", g_eq_mix);
+	eq_draw_slider(dc, &r, "MIX", buf, RGB(255, 255, 255), g_eq_mix / EQ_MIXMAX, 0, 1);
+
+	eq_slider_rect(SL_TILT, &r);
+	snprintf(buf, sizeof buf, (std && g_eqv_ok[EQ_NP]) ? "%+.2f dB" : "--", g_eqv[EQ_NP]);
+	eq_draw_slider(dc, &r, "TILT", buf, RGB(255, 255, 255), (g_eqv[EQ_NP] + 6.0) / 12.0, 1, std);
+}
+
+static void draw_eq_bands(HDC dc) {
+	RECT r;
+	int b, std = eq_std();
+	char buf[16];
+
+	fill_rect(dc, EQ_BX, EQ_GY, EQ_BANDW, 8 * EQ_BPITCH + 44, C_EQBG);
+	for (b = 0; b < 8; b++) {
+		int sel = std && b == g_eq_band, t = eq_btype(b);
+		eq_band_rect(b, &r);
+		fill_rect(dc, r.left, r.top, r.right - r.left, r.bottom - r.top,
+				sel ? RGB(52, 108, 200) : std ? RGB(56, 56, 61) : RGB(44, 44, 48));
+		DrawEdge(dc, &r, EDGE_RAISED, BF_RECT);
+		text(dc, g_bold, std ? RGB(255, 255, 255) : RGB(120, 120, 124), r.left + 10, r.top, 24, EQ_BH,
+				DT_LEFT | DT_VCENTER, BAND_LBL[b]);
+		snprintf(buf, sizeof buf, "%s", (b == 0 || b == 7) ? (t >= 0 ? EQ_TYPES[t] : "--") : "PEQ");
+		text(dc, g_smallbold, std ? RGB(225, 225, 230) : RGB(120, 120, 124), r.left + 38, r.top, 58, EQ_BH,
+				DT_LEFT | DT_VCENTER, buf);
+	}
+	eq_bsolo_rect(&r);
+	button(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, g_eq_solo == 1 ? C_SOLO : C_DARK,
+			g_eq_solo == 1 ? RGB(0, 0, 0) : RGB(255, 255, 255), "BAND SOLO");
+}
+
+static void draw_eq_read(HDC dc) {
+	RECT r;
+	char lab[24], val[32];
+	int b = g_eq_band, gi = band_g(b), t;
+	double lo, hi;
+
+	fill_rect(dc, EQ_X, EQ_RY, EQ_W, EQ_RH, C_EQBG);
+	if (!eq_std()) return;
+	if (b == 0 || b == 7) {
+		t = eq_btype(b);
+		eq_type_rect(&r);
+		text(dc, g_small, RGB(175, 175, 180), EQ_X, EQ_RY, 92, 16, DT_LEFT | DT_VCENTER, "TYPE");
+		button(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, RGB(64, 64, 68), RGB(255, 255, 255),
+				t >= 0 ? EQ_TYPES[t] : "--");
+	}
+	eq_frange(b, &lo, &hi);
+
+	eq_slider_rect(SL_GAIN, &r);
+	snprintf(lab, sizeof lab, "GAIN %s", BAND_LBL[b]);
+	snprintf(val, sizeof val, g_eqv_ok[gi] ? "%.1f dB" : "--", g_eqv[gi]);
+	eq_draw_slider(dc, &r, lab, val, RGB(255, 255, 255), (g_eqv[gi] + 15.0) / 30.0, 1, eq_has_gain(b));
+
+	if (eq_has_q(b)) {
+		eq_slider_rect(SL_Q, &r);
+		snprintf(lab, sizeof lab, "Q %s", BAND_LBL[b]);
+		snprintf(val, sizeof val, g_eqv_ok[gi + 2] ? "%.2f" : "--", g_eqv[gi + 2]);
+		eq_draw_slider(dc, &r, lab, val, RGB(60, 220, 100), log(g_eqv[gi + 2] / 0.44) / log(10.0 / 0.44), 0, 1);
+	}
+
+	eq_slider_rect(SL_FREQ, &r);
+	snprintf(lab, sizeof lab, "FREQ %s", BAND_LBL[b]);
+	if (g_eqv_ok[gi + 1]) fmt_freq(g_eqv[gi + 1], val, sizeof val);
+	else                  snprintf(val, sizeof val, "--");
+	eq_draw_slider(dc, &r, lab, val, RGB(70, 140, 255), log(g_eqv[gi + 1] / lo) / log(hi / lo), 0, 1);
+}
+
+static void draw_eq_graph(HDC dc) {
+	static const int flab[] = {20, 40, 60, 100, 200, 400, 600, 1000, 2000, 3000, 4000, 6000, 10000, 20000};
+	static POINT pts[420];
+	EqBand bd[8];
+	char buf[16];
+	int k, d, m, x, y, np = 0, y0 = eq_gy(0.0), std = eq_std();
+	HGDIOBJ op, ob;
+
+	fill_rect(dc, EQ_GX, EQ_GY, EQ_GW, EQ_GH, RGB(0, 0, 0));
+	for (k = -20; k <= 20; k += 5) /* gain grid */
+		fill_rect(dc, EQ_PX0, eq_gy(k), EQ_PX1 - EQ_PX0, 1, k == 0 ? RGB(88, 88, 94) : RGB(46, 46, 50));
+	for (d = 10; d <= 10000; d *= 10) /* frequency grid */
+		for (m = 1; m <= 9; m++) {
+			int f = m * d;
+			if (f < 20 || f > 20000) continue;
+			fill_rect(dc, eq_fx(f), EQ_PY0, 1, EQ_PY1 - EQ_PY0, m == 1 ? RGB(80, 80, 86) : RGB(44, 44, 48));
+		}
+	fill_rect(dc, EQ_PX1 - 1, EQ_PY0, 1, EQ_PY1 - EQ_PY0, RGB(80, 80, 86));
+	SelectObject(dc, g_small);
+	SetBkMode(dc, TRANSPARENT);
+	SetTextColor(dc, RGB(150, 150, 156));
+	for (k = 0; k < (int) (sizeof flab / sizeof flab[0]); k++) {
+		RECT r;
+		x = eq_fx(flab[k]);
+		if (flab[k] >= 1000) snprintf(buf, sizeof buf, "%dK", flab[k] / 1000);
+		else                 snprintf(buf, sizeof buf, "%d", flab[k]);
+		SetRect(&r, x - 16, EQ_PY1 + 2, x + 16, EQ_PY1 + 16);
+		DrawTextA(dc, buf, -1, &r, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+	}
+
+	if (!std) {
+		RECT r;
+		SetRect(&r, EQ_GX, EQ_GY, EQ_GX + EQ_GW, EQ_GY + EQ_GH);
+		SetTextColor(dc, RGB(200, 200, 205));
+		snprintf(buf, sizeof buf, "%s", g_eq_mdl >= 0 ? EQ_MODELS[g_eq_mdl] : "--");
+		{
+			char msg[96];
+			snprintf(msg, sizeof msg, "EQ model %s: only the STD model bands are shown here", buf);
+			DrawTextA(dc, msg, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+		}
+		return;
+	}
+
+	eq_prepare(bd);
+	{
+		double tilt = g_eqv_ok[EQ_NP] ? g_eqv[EQ_NP] : 0.0;
+		double mixf = g_eq_mix_ok ? g_eq_mix / 100.0 : 1.0; /* 0: flat, 100: the EQ as set, 125: 1.25 times it */
+		for (x = EQ_PX0; x <= EQ_PX1 && np < 418; x += 3) {
+			double db = mixf * eq_eval_db(bd, eq_xf(x), -tilt);
+			y = eq_gy(db);
+			if (y < EQ_PY0 + 1) y = EQ_PY0 + 1;
+			if (y > EQ_PY1 - 1) y = EQ_PY1 - 1;
+			pts[np].x = x;
+			pts[np].y = y;
+			np++;
+			fill_rect(dc, x, y < y0 ? y : y0, 3, (y < y0 ? y0 - y : y - y0) + 1,
+					g_eq_on == 1 ? RGB(52, 36, 14) : RGB(36, 36, 38));
+		}
+	}
+	for (k = 0; k < 8; k++) { /* band lines and labels */
+		int gi = band_g(k), sel = (k == g_eq_band);
+		if (!g_eqv_ok[gi + 1]) continue;
+		x = eq_fx(g_eqv[gi + 1]);
+		fill_rect(dc, x, EQ_PY0, sel ? 2 : 1, EQ_PY1 - EQ_PY0, sel ? RGB(61, 130, 255) : RGB(78, 78, 84));
+		SelectObject(dc, g_smallbold);
+		SetTextColor(dc, sel ? RGB(255, 255, 255) : RGB(160, 160, 166));
+		{
+			RECT r;
+			SetRect(&r, x - 12, EQ_GY + 2, x + 12, EQ_GY + 18);
+			DrawTextA(dc, BAND_LBL[k], -1, &r, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+		}
+	}
+	op = SelectObject(dc, g_eq_on == 1 ? g_pen_curve : g_pen_curve_off);
+	if (np > 1) Polyline(dc, pts, np);
+	SelectObject(dc, g_pen_hdl);
+	ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+	for (k = 0; k < 8; k++) { /* handles */
+		int gi = band_g(k);
+		if (!g_eqv_ok[gi + 1]) continue;
+		x = eq_fx(g_eqv[gi + 1]);
+		y = (eq_has_gain(k) && g_eqv_ok[gi]) ? eq_gy(g_eqv[gi]) : y0;
+		if (y < EQ_PY0) y = EQ_PY0;
+		if (y > EQ_PY1) y = EQ_PY1;
+		Ellipse(dc, x - 8, y - 8, x + 9, y + 9);
+	}
+	SelectObject(dc, op);
+	SelectObject(dc, ob);
+}
+
+static void draw_eq(HDC dc, const RECT *dirty) {
+	RECT z, x;
+
+	fill_rect(dc, EQ_X - 6, EQ_Y - 4, EQ_W + 12, STRIP_BOT - EQ_Y + 4, C_EQBG);
+	SetBkMode(dc, TRANSPARENT);
+	eq_zone_rect(EZ_HEAD, &z);
+	if (IntersectRect(&x, dirty, &z)) draw_eq_head(dc);
+	eq_zone_rect(EZ_GRAPH, &z);
+	if (IntersectRect(&x, dirty, &z)) draw_eq_graph(dc);
+	eq_zone_rect(EZ_BANDS, &z);
+	if (IntersectRect(&x, dirty, &z)) draw_eq_bands(dc);
+	eq_zone_rect(EZ_READ, &z);
+	if (IntersectRect(&x, dirty, &z)) draw_eq_read(dc);
+}
+
+/* ---- mouse ----------------------------------------------------------------- */
+static int eq_hit(int x, int y, int *idx) {
+	RECT r, on, mdl;
+	POINT p;
+	int b, best = -1, bd2 = 15 * 15, std = eq_std();
+
+	p.x = x;
+	p.y = y;
+	*idx = 0;
+	eq_head_rects(&on, &mdl);
+	if (PtInRect(&on, p)) return EH_ON;
+	if (PtInRect(&mdl, p)) return EH_MODEL;
+	for (b = SL_MIX; b <= SL_TILT; b++) {
+		eq_slider_rect(b, &r);
+		if (PtInRect(&r, p)) { *idx = b; return EH_SLIDER; }
+	}
+	eq_bsolo_rect(&r);
+	if (PtInRect(&r, p)) return EH_BSOLO;
+	if (!std) return EH_NONE;
+	for (b = 0; b < 8; b++) {
+		eq_band_rect(b, &r);
+		if (PtInRect(&r, p)) { *idx = b; return EH_BAND; }
+	}
+	if (g_eq_band == 0 || g_eq_band == 7) {
+		eq_type_rect(&r);
+		if (PtInRect(&r, p)) return EH_TYPE;
+	}
+	for (b = SL_GAIN; b <= SL_FREQ; b++) {
+		if (b == SL_Q && !eq_has_q(g_eq_band)) continue;
+		eq_slider_rect(b, &r);
+		if (PtInRect(&r, p)) { *idx = b; return EH_SLIDER; }
+	}
+	for (b = 0; b < 8; b++) { /* the band handles in the graph */
+		int gi = band_g(b), hx, hy, dx, dy;
+		if (!g_eqv_ok[gi + 1]) continue;
+		hx = eq_fx(g_eqv[gi + 1]);
+		hy = (eq_has_gain(b) && g_eqv_ok[gi]) ? eq_gy(g_eqv[gi]) : eq_gy(0.0);
+		dx = x - hx;
+		dy = y - hy;
+		if (dx * dx + dy * dy <= bd2) { bd2 = dx * dx + dy * dy; best = b; }
+	}
+	if (best >= 0) { *idx = best; return EH_HANDLE; }
+	return EH_NONE;
+}
+
+/* A choice from a menu at (x, y) of the window: index, or -1. */
+static int popup_pick(const char *const *items, int n, int cur, int x, int y) {
+	HMENU m = CreatePopupMenu();
+	POINT p;
+	int k, r;
+
+	for (k = 0; k < n; k++)
+		AppendMenuA(m, MF_STRING | (k == cur ? MF_CHECKED : 0), (UINT_PTR) (1000 + k), items[k]);
+	p.x = x;
+	p.y = y;
+	ClientToScreen(g_wnd, &p);
+	r = (int) TrackPopupMenu(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, p.x, p.y, 0, g_wnd, NULL);
+	DestroyMenu(m);
+	return r ? r - 1000 : -1;
+}
+
+static void set_eq_band(int b) {
+	if (b != g_eq_band) {
+		g_eq_band = b;
+		inv_eq(EZ_GRAPH | EZ_BANDS | EZ_READ);
+	}
+}
+
+/* change a parameter while the mouse is dragging: shown at once, sent by the next tick */
+static void eq_put(int k, float v) {
+	set_eqp(k, v);
+	g_eq_pend |= 1u << k;
+	g_eq_dragmask |= 1u << k;
+}
+
+static void eq_put_mix(float v) {
+	set_eq_mix(v);
+	g_eq_pend |= 1u << EQ_MIXB;
+	g_eq_dragmask |= 1u << EQ_MIXB;
+}
+
+/* change a parameter and send it right away (double-click) */
+static void eq_set_now(int k, float v) {
+	set_eqp(k, v);
+	wSetTokenFloat(eq_tok(k), v);
+}
+
+static void eq_toggle(wtoken tok, int cur, void (*setter)(int)) {
+	int v = (cur == 1) ? 0 : 1;
+	wSetTokenInt(tok, v);
+	setter(v);
+}
+
+static void eq_set_model(int i) {
+	char buf[S_STRINGS];
+
+	if (i < 0 || i > 6 || i == g_eq_mdl) return;
+	snprintf(buf, sizeof buf, "%s", EQ_MODELS[i]);
+	wSetTokenString(SRC[out_gid(g_out)].eq_mdl, buf);
+	eq_clear_params(); /* the numbered parameters mean something else with another model */
+	set_eq_mdl(i);
+	g_eq_reread = 1;
+	inv_eq(EZ_GRAPH | EZ_BANDS | EZ_READ);
+}
+
+static void eq_set_type(int side, int ti) {
+	char buf[S_STRINGS];
+
+	if (ti < 0 || ti > 12) return;
+	snprintf(buf, sizeof buf, "%s", EQ_TYPES[ti]);
+	wSetTokenString(eq_tok(side == 0 ? 4 : 26), buf);
+	set_eqt(side, ti);
+}
+
+static void eq_drag(int x, int y) {
+	int b = g_eq_band, gi = band_g(b);
+	double lo, hi, f, g, frac;
+	RECT r;
+
+	if (g_drag == DRAG_EQH) { /* band handle: frequency and gain */
+		eq_frange(b, &lo, &hi);
+		f = eq_xf(x);
+		if (f < lo) f = lo;
+		if (f > hi) f = hi;
+		eq_put(gi + 1, (float) qz(f, 0.1));
+		if (eq_has_gain(b)) {
+			g = eq_yg(y);
+			if (g > 15.0) g = 15.0;
+			if (g < -15.0) g = -15.0;
+			g = qz(g, 0.1);
+			if (g > -0.3 && g < 0.3) g = 0.0;
+			eq_put(gi, (float) g);
+		}
+	} else if (g_drag == DRAG_EQS) {
+		eq_slider_rect(g_eq_slider, &r);
+		frac = (double) (x - r.left) / (r.right - r.left);
+		if (frac < 0.0) frac = 0.0;
+		if (frac > 1.0) frac = 1.0;
+		switch (g_eq_slider) {
+		case SL_GAIN:
+			g = qz(-15.0 + 30.0 * frac, 0.1);
+			if (g > -0.3 && g < 0.3) g = 0.0;
+			eq_put(gi, (float) g);
+			break;
+		case SL_Q:
+			eq_put(gi + 2, (float) qz(0.44 * pow(10.0 / 0.44, frac), 0.01));
+			break;
+		case SL_FREQ:
+			eq_frange(b, &lo, &hi);
+			eq_put(gi + 1, (float) qz(lo * pow(hi / lo, frac), 0.1));
+			break;
+		case SL_MIX:
+			eq_put_mix((float) qz(frac * EQ_MIXMAX, 1.0));
+			break;
+		default:
+			g = qz(-6.0 + 12.0 * frac, 0.25);
+			if (g > -0.2 && g < 0.2) g = 0.0;
+			eq_put(EQ_NP, (float) g);
+			break;
+		}
+	}
+}
+
+/* a click in the EQ panel */
+static void eq_click(int x, int y) {
+	int what, idx, k;
+	RECT r, on, mdl;
+	int std = eq_std();
+
+	what = eq_hit(x, y, &idx);
+	eq_head_rects(&on, &mdl);
+	switch (what) {
+	case EH_ON:    eq_toggle(SRC[out_gid(g_out)].eq_on, g_eq_on, set_eq_on); break;
+	case EH_BSOLO: eq_toggle(SRC[out_gid(g_out)].eq_solo, g_eq_solo, set_eq_solo); break;
+	case EH_MODEL:
+		k = popup_pick(EQ_MODELS, 7, g_eq_mdl, mdl.left, mdl.bottom);
+		eq_set_model(k);
+		break;
+	case EH_BAND:  set_eq_band(idx); break;
+	case EH_TYPE:
+		eq_type_rect(&r);
+		k = popup_pick(EQ_TYPES, 13, eq_btype(g_eq_band), r.left, r.bottom);
+		eq_set_type(g_eq_band == 0 ? 0 : 1, k);
+		break;
+	case EH_SLIDER:
+		if (idx == SL_GAIN && !eq_has_gain(g_eq_band)) break;
+		if ((idx == SL_TILT || idx < SL_MIX) && !std) break;
+		g_drag = DRAG_EQS;
+		g_eq_slider = idx;
+		SetCapture(g_wnd);
+		eq_drag(x, y);
+		break;
+	case EH_HANDLE:
+		set_eq_band(idx);
+		g_drag = DRAG_EQH;
+		SetCapture(g_wnd);
+		break;
+	default:
+		break;
+	}
+}
+
+/* double-click: gain, tilt to 0 dB, mix to 100 % (the range goes to 125 %) */
+static void eq_dblclick(int x, int y) {
+	int what, idx, gi = band_g(g_eq_band);
+
+	what = eq_hit(x, y, &idx);
+	if (what == EH_HANDLE) {
+		set_eq_band(idx);
+		if (eq_has_gain(idx)) eq_set_now(band_g(idx), 0.0f);
+	} else if (what == EH_SLIDER && idx == SL_GAIN) {
+		if (eq_has_gain(g_eq_band)) eq_set_now(gi, 0.0f);
+	} else if (what == EH_SLIDER && idx == SL_TILT) {
+		if (eq_std()) eq_set_now(EQ_NP, 0.0f);
+	} else if (what == EH_SLIDER && idx == SL_MIX) {
+		set_eq_mix(100.0f);
+		wSetTokenFloat(SRC[out_gid(g_out)].eq_mix, 100.0f);
+	} else {
+		eq_click(x, y); /* fast double-tap on a button */
+	}
+}
+
+/* the wheel over the graph or the readouts changes the Q of the selected band */
+static void eq_wheel(int x, int y, int delta) {
+	int gi = band_g(g_eq_band);
+	double q;
+
+	if (g_view != VIEW_EQ || !g_connected || !eq_std() || !g_eqv_ok[gi + 2] || !eq_has_q(g_eq_band)) return;
+	if (x < EQ_X || x >= EQ_X + EQ_GW || y < EQ_GY || y >= EQ_RY + EQ_RH) return;
+	q = g_eqv[gi + 2] * pow(1.12, delta / 120.0);
+	if (q < 0.44) q = 0.44;
+	if (q > 10.0) q = 10.0;
+	set_eqp(gi + 2, (float) qz(q, 0.01));
+	g_eq_pend |= 1u << (gi + 2);
+}
+
+/* ---- MIXER / OUTPUT view -------------------------------------------------- */
+static void set_view(int v) {
+	int k;
+
+	if (v < 0 || v == g_view) return;
+	end_drag();
+	g_view = v;
+	for (k = 0; k < NBANK; k++)
+		if (g_bankbtn[k]) ShowWindow(g_bankbtn[k], v == VIEW_MIXER ? SW_SHOW : SW_HIDE);
+	refresh_view();
+	if (g_connected) read_view();
+	if (g_viewbtn) InvalidateRect(g_viewbtn, NULL, FALSE);
+	RedrawWindow(g_wnd, NULL, NULL, RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW | RDW_ALLCHILDREN);
+}
+
+/* ---- DYN panel (OUTPUT DYN view) ------------------------------------------- */
+enum {DS_THR, DS_RATIO, DS_KNEE, DS_ATT, DS_HLD, DS_REL, DS_GAIN, DS_MIX, DS_KF, DS_KQ, DS_N};
+enum {DH_NONE, DH_ON, DH_MODEL, DH_KSRC, DH_KFILT, DH_KSOLO, DH_SLIDER, DH_DET, DH_AUTO, DH_THR, DH_ENV, DH_ENVSW};
+static const char *const DS_LBL[DS_N] = {"THRESHOLD", "RATIO", "KNEE", "ATTACK", "HOLD", "RELEASE", "GAIN", "MIX",
+		"KEY FREQ", "KEY Q"};
+typedef struct {int k, mode; double lo, hi, step;} DySl; /* mode: 0 linear, 1 logarithmic, 2 ratio list */
+static const DySl DY_SL[DS_N] = {
+	{1, 0, -60, 0, 0.5}, {2, 2, 0, 16, 1}, {3, 0, 0, 5, 1}, {5, 0, 0, 120, 1}, {6, 0, 1, 200, 1},
+	{7, 1, 4, 4000, 0}, {DY_GAINK, 0, -6, 12, 0.5}, {DY_MIXK, 0, 0, 100, 1}, {DY_SCFK, 1, 20, 20000, 0.1},
+	{DY_SCQK, 1, 0.44, 10, 0.01}};
+static int g_dy_slider, g_dy_envh;          /* slider / envelope handle being dragged */
+static HPEN g_pen_dyc, g_pen_dyc_off, g_pen_env, g_pen_envg, g_pen_ylw;
+static HBRUSH g_br_envg;
+
+#define DY_ATT_PX  110.0                    /* envelope drawing: pixels per full-scale value */
+#define DY_HLD_PX  70.0
+#define DY_REL_PX  160.0
+
+static double dy_hi(int id) {
+	return (id == DS_HLD && dy_is_exp()) ? 1000.0 : DY_SL[id].hi;
+}
+
+static double dy_val2frac(int id, double v) {
+	double lo = DY_SL[id].lo, hi = dy_hi(id), f;
+	int k, best = 0;
+
+	if (DY_SL[id].mode == 1) {
+		f = (v > lo) ? log(v / lo) / log(hi / lo) : 0.0;
+	} else if (DY_SL[id].mode == 2) {
+		for (k = 1; k < 17; k++)
+			if (fabs(DY_RATIOS[k] - v) < fabs(DY_RATIOS[best] - v)) best = k;
+		f = best / 16.0;
+	} else {
+		f = (v - lo) / (hi - lo);
+	}
+	return f < 0.0 ? 0.0 : f > 1.0 ? 1.0 : f;
+}
+
+static double dy_frac2val(int id, double f) {
+	double lo = DY_SL[id].lo, hi = dy_hi(id), v;
+
+	if (f < 0.0) f = 0.0;
+	if (f > 1.0) f = 1.0;
+	if (DY_SL[id].mode == 2) return DY_RATIOS[(int) (f * 16.0 + 0.5)];
+	if (DY_SL[id].mode == 1) {
+		if (id == DS_REL) { /* 130 steps */
+			v = lo * pow(hi / lo, (int) (f * 129.0 + 0.5) / 129.0);
+			v = floor(v * 10.0 + 0.5) / 10.0;
+		} else {
+			v = qz(lo * pow(hi / lo, f), DY_SL[id].step);
+		}
+	} else {
+		v = qz(lo + f * (hi - lo), DY_SL[id].step);
+	}
+	return v < lo ? lo : v > hi ? hi : v;
+}
+
+static void dy_fmt(int id, double v, char *b, size_t n) {
+	switch (id) {
+	case DS_THR:   snprintf(b, n, "%.1f dB", v); break;
+	case DS_RATIO: snprintf(b, n, "%g:1", v); break;
+	case DS_KNEE:  snprintf(b, n, "%d", (int) (v + 0.5)); break;
+	case DS_GAIN:  snprintf(b, n, "%+.1f dB", v); break;
+	case DS_MIX:   snprintf(b, n, "%.0f %%", v); break;
+	case DS_KF:    fmt_freq(v, b, n); break;
+	case DS_KQ:    snprintf(b, n, "%.2f", v); break;
+	default:       snprintf(b, n, "%.0f ms", v); break;
+	}
+}
+
+static void dy_slider_rect(int id, RECT *r) {
+	switch (id) {
+	case DS_GAIN: SetRect(r, EQ_X + 290, EQ_Y + 2, EQ_X + 470, EQ_Y + 38); break;
+	case DS_MIX:  SetRect(r, EQ_X + 490, EQ_Y + 2, EQ_X + 640, EQ_Y + 38); break;
+	case DS_KF:   SetRect(r, EQ_X + 356, EQ_Y + 44, EQ_X + 496, EQ_Y + 80); break;
+	case DS_KQ:   SetRect(r, EQ_X + 512, EQ_Y + 44, EQ_X + 642, EQ_Y + 80); break;
+	default: {
+		int x = EQ_X + id * 138;
+		SetRect(r, x, EQ_RY, x + 130, EQ_RY + EQ_RH);
+		break;
+	}
+	}
+}
+
+static void dy_head_rects(RECT *on, RECT *mdl, RECT *ks, RECT *kf, RECT *kso) {
+	SetRect(on, EQ_X, EQ_Y + 4, EQ_X + 70, EQ_Y + 36);
+	SetRect(mdl, EQ_X + 82, EQ_Y + 2, EQ_X + 272, EQ_Y + 38);
+	SetRect(ks, EQ_X, EQ_Y + 44, EQ_X + 170, EQ_Y + 80);
+	SetRect(kf, EQ_X + 182, EQ_Y + 44, EQ_X + 344, EQ_Y + 80);
+	SetRect(kso, EQ_X + EQ_W - 110, EQ_Y + 46, EQ_X + EQ_W, EQ_Y + 78);
+}
+
+/* AUTO ENV is OFF (the envelope is set by hand: ENVELOPE LIN / LOG is then available) */
+static int dy_auto_off(void) {
+	return g_dyv_ok[9] && g_dyv[9] < 0.5f;
+}
+
+/* DETECTOR PEAK / RMS (0, 1), AUTO ENV OFF / ON (2, 3), ENVELOPE LIN / LOG (4, 5; only with AUTO ENV OFF) */
+static void dy_btn_rect(int i, RECT *r) {
+	int y = DY_BY + 34 + DY_ENVH + 8 + 34, x;
+	if (i < 2)       x = DY_EX + 14 + i * 58;
+	else if (i < 4)  x = DY_EX + DY_EW - 14 - 114 + (i - 2) * 58;
+	else             x = DY_EX + DY_EW / 2 - 57 + (i - 4) * 58;
+	SetRect(r, x, y, x + 56, y + 36);
+}
+
+#define DY_DBMIN (-60.0)                      /* scale of the curve: DY_DBMIN .. 0 dB, as on the console */
+
+static int dy_x(double db) {
+	if (db < DY_DBMIN) db = DY_DBMIN;
+	if (db > 0.0) db = 0.0;
+	return DY_PX0 + (int) ((db - DY_DBMIN) / -DY_DBMIN * (DY_PX1 - DY_PX0) + 0.5);
+}
+
+static int dy_y(double db) {
+	if (db < DY_DBMIN) db = DY_DBMIN;
+	if (db > 0.0) db = 0.0;
+	return DY_PY1 - (int) ((db - DY_DBMIN) / -DY_DBMIN * (DY_PY1 - DY_PY0) + 0.5);
+}
+
+static double dy_getv(int k, double def) {
+	return g_dyv_ok[k] ? g_dyv[k] : def;
+}
+
+/* Output level (dB) for an input level x (dB): the static curve of the compressor (soft knee) or expander,
+ * then the gain, then the mix of dry and processed. The knee width is 4 dB per knee step (display only). */
+static double dy_out_db(double x) {
+	double thr = dy_getv(1, 0.0), ratio = dy_getv(2, 1.1), w = 4.0 * dy_getv(3, 0.0), gain = dy_getv(DY_GAINK, 0.0);
+	double mix = dy_getv(DY_MIXK, 100.0) / 100.0, y, d, lin;
+
+	if (w < 0.01) w = 0.01;
+	if (!dy_is_exp()) {
+		if (2.0 * (x - thr) < -w) {
+			y = x;
+		} else if (2.0 * (x - thr) > w) {
+			y = thr + (x - thr) / ratio;
+		} else {
+			d = x - thr + w / 2.0;
+			y = x + (1.0 / ratio - 1.0) * d * d / (2.0 * w);
+		}
+	} else {
+		if (2.0 * (x - thr) > w) {
+			y = x;
+		} else if (2.0 * (x - thr) < -w) {
+			y = x - (ratio - 1.0) * (thr - x);
+		} else {
+			d = thr - x + w / 2.0;
+			y = x - (ratio - 1.0) * d * d / (2.0 * w);
+		}
+	}
+	lin = (1.0 - mix) + mix * pow(10.0, (y + gain - x) / 20.0);
+	return lin > 1e-6 ? x + 20.0 * log10(lin) : x - 120.0;
+}
+
+/* envelope drawing: the points of the shape */
+static void dy_env_pts(int *xa, int *xp, int *xh, int *xr, int *yt, int *yb) {
+	double att = dy_getv(5, 0.0), hld = dy_getv(6, 1.0), rel = dy_getv(7, 4.0), hmax = dy_hi(DS_HLD);
+	double frac = (rel > 4.0) ? log(rel / 4.0) / log(1000.0) : 0.0;
+
+	*xp = DY_EX + 150;
+	*xa = *xp - (int) (att / 120.0 * DY_ATT_PX + 0.5);
+	*xh = *xp + (int) (hld / hmax * DY_HLD_PX + 0.5);
+	*xr = *xh + (int) (frac * DY_REL_PX + 0.5);
+	*yt = DY_BY + 34 + 26;
+	*yb = DY_BY + 34 + DY_ENVH - 18;
+}
+
+/* ---- drawing --------------------------------------------------------------- */
+static void dy_dropbox(HDC dc, const RECT *r, const char *label, const char *val, int enabled) {
+	int k, w = r->right - r->left;
+
+	fill_rect(dc, r->left, r->top, w, r->bottom - r->top, RGB(48, 48, 52));
+	text(dc, g_small, RGB(175, 175, 180), r->left + 10, r->top + 2, w - 30, 14, DT_LEFT, label);
+	text(dc, g_bold, enabled ? RGB(255, 255, 255) : RGB(120, 120, 124), r->left + 10, r->top + 15, w - 36, 20,
+			DT_LEFT | DT_VCENTER, val);
+	for (k = 0; k < 5; k++)
+		fill_rect(dc, r->right - 26 + k, r->top + 14 + k, 13 - 2 * k, 1, RGB(200, 200, 205));
+}
+
+static void dy_slider(HDC dc, int id, COLORREF c, int enabled) {
+	RECT r;
+	char val[32];
+	double v = g_dyv_ok[DY_SL[id].k] ? g_dyv[DY_SL[id].k] : DY_SL[id].lo;
+
+	dy_slider_rect(id, &r);
+	if (g_dyv_ok[DY_SL[id].k]) dy_fmt(id, v, val, sizeof val);
+	else                       snprintf(val, sizeof val, "--");
+	eq_draw_slider(dc, &r, DS_LBL[id], val, c, dy_val2frac(id, v), 0, enabled);
+}
+
+static void draw_dy_head(HDC dc) {
+	RECT on, mdl, ks, kf, kso;
+	int og = out_gid(g_out), comp = dy_comp();
+	const char *s;
+
+	dy_head_rects(&on, &mdl, &ks, &kf, &kso);
+	fill_rect(dc, EQ_X, EQ_Y, EQ_W, DY_HEAD_H, C_EQBG);
+	button(dc, on.left, on.top, on.right - on.left, on.bottom - on.top, g_dyn_on[og] == 1 ? C_SOLO : C_DARK,
+			g_dyn_on[og] == 1 ? RGB(0, 0, 0) : RGB(255, 255, 255), "ON");
+	dy_dropbox(dc, &mdl, "DYN MODEL", g_dy_mdl >= 0 ? DY_MODELS[g_dy_mdl] : "--", 1);
+	if (comp) {
+		dy_slider(dc, DS_GAIN, RGB(255, 255, 255), 1);
+		dy_slider(dc, DS_MIX, RGB(255, 255, 255), 1);
+	}
+	dy_dropbox(dc, &ks, "KEY SOURCE", g_dsc_src >= 0 ? DSC_SRCS[g_dsc_src] : "--", 1);
+	s = g_dsc_type >= 0 ? DSC_TYPES[g_dsc_type] : "--";
+	dy_dropbox(dc, &kf, "KEY FILTER", s, 1);
+	if (g_dsc_type > 0) {
+		dy_slider(dc, DS_KF, RGB(70, 140, 255), 1);
+		dy_slider(dc, DS_KQ, RGB(60, 220, 100), 1);
+	}
+	button(dc, kso.left, kso.top, kso.right - kso.left, kso.bottom - kso.top, g_dsc_solo == 1 ? C_SOLO : C_DARK,
+			g_dsc_solo == 1 ? RGB(0, 0, 0) : RGB(255, 255, 255), "KEY SOLO");
+}
+
+static void draw_dy_graph(HDC dc) {
+	static POINT pts[160];
+	int db, np = 0, x, y, og = out_gid(g_out);
+	char b[16];
+	HGDIOBJ op, ob;
+
+	fill_rect(dc, EQ_X, DY_BY, DY_GW, DY_BH, C_EQBG);
+	fill_rect(dc, DY_PX0, DY_PY0, DY_PX1 - DY_PX0 + 1, DY_PY1 - DY_PY0 + 1, RGB(0, 0, 0));
+	SelectObject(dc, g_small);
+	SetBkMode(dc, TRANSPARENT);
+	SetTextColor(dc, RGB(150, 150, 156));
+	for (db = -60; db <= 0; db += 10) { /* grid and scales */
+		RECT r;
+		COLORREF c = db == 0 ? RGB(88, 88, 94) : RGB(46, 46, 50);
+		fill_rect(dc, DY_PX0, dy_y(db), DY_PX1 - DY_PX0 + 1, 1, c);
+		fill_rect(dc, dy_x(db), DY_PY0, 1, DY_PY1 - DY_PY0 + 1, c);
+		snprintf(b, sizeof b, "%d", db);
+		SetRect(&r, EQ_X + 16, dy_y(db) - 7, DY_PX0 - 3, dy_y(db) + 7);
+		DrawTextA(dc, b, -1, &r, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+		SetRect(&r, dy_x(db) - 14, DY_PY1 + 2, dy_x(db) + 14, DY_PY1 + 16);
+		DrawTextA(dc, b, -1, &r, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+	}
+	for (db = 0; db > -40; db -= 2) { /* LED-like meter: gain reduction, from the top down (same scale as the curve) */
+		int y0 = dy_y(db), h = dy_y(db - 2) - y0 - 1;
+		int lit = g_dyn_on[og] == 1 && g_dyn_gr > 0.3f && g_dyn_gr > (float) (-db);
+		fill_rect(dc, EQ_X + 4, y0, 10, h, lit ? RGB(235, 40, 40) : RGB(70, 26, 26));
+	}
+	if (!dy_comp()) {
+		RECT r;
+		char msg[96];
+		SetRect(&r, DY_PX0, DY_PY0, DY_PX1, DY_PY1);
+		SetTextColor(dc, RGB(200, 200, 205));
+		snprintf(msg, sizeof msg, "Model %s: only the COMP and EXP are shown here", g_dy_mdl >= 0 ? DY_MODELS[g_dy_mdl] : "--");
+		DrawTextA(dc, msg, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+		return;
+	}
+	for (x = DY_PX0; x <= DY_PX1 && np < 158; x += 3) {
+		y = dy_y(dy_out_db(DY_DBMIN + (double) (x - DY_PX0) * -DY_DBMIN / (DY_PX1 - DY_PX0)));
+		pts[np].x = x;
+		pts[np].y = y;
+		np++;
+	}
+	op = SelectObject(dc, g_dyn_on[og] == 1 ? g_pen_dyc : g_pen_dyc_off);
+	if (np > 1) Polyline(dc, pts, np);
+	if (g_dyn_on[og] == 1 && g_dy_hi > DY_DBMIN + 1.0) { /* the signal along the curve: yellow part, as on the console */
+		double lo = g_dy_lo, hi = g_dy_hi, xi;
+		static POINT yp[100];
+		int n = 0;
+		if (hi - lo < 3.0) lo = hi - 3.0;
+		if (lo < DY_DBMIN) lo = DY_DBMIN;
+		for (xi = lo; xi <= hi + 0.01 && n < 98; xi += 1.0) {
+			yp[n].x = dy_x(xi);
+			yp[n].y = dy_y(dy_out_db(xi));
+			n++;
+		}
+		yp[n].x = dy_x(hi);
+		yp[n].y = dy_y(dy_out_db(hi));
+		n++;
+		SelectObject(dc, g_pen_ylw);
+		if (n > 1) Polyline(dc, yp, n);
+	}
+	if (g_dyn_on[og] == 1 && g_dyn_key > NO_LEVEL + 1.0f) { /* raw reading of the meter and level drawn, to calibrate */
+		char kb[40];
+		RECT kr;
+		snprintf(kb, sizeof kb, "key %.1f dB", DY_KEY_CAL(g_dyn_key));
+		SetRect(&kr, DY_PX1 - 110, DY_PY1 - 18, DY_PX1 - 4, DY_PY1 - 3);
+		SelectObject(dc, g_small);
+		SetTextColor(dc, RGB(150, 150, 156));
+		DrawTextA(dc, kb, -1, &kr, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
+	}
+	y = dy_y(dy_getv(1, 0.0)); /* threshold line and its handle */
+	fill_rect(dc, DY_PX0, y, DY_PX1 - DY_PX0 + 1, 1, RGB(200, 200, 205));
+	SelectObject(dc, g_pen_hdl);
+	ob = SelectObject(dc, GetStockObject(WHITE_BRUSH));
+	Ellipse(dc, DY_PX1 + 5, y - 11, DY_PX1 + 27, y + 11);
+	fill_rect(dc, DY_PX1 + 10, y - 5, 12, 2, RGB(0, 0, 0));
+	fill_rect(dc, DY_PX1 + 10, y - 1, 12, 2, RGB(0, 0, 0));
+	fill_rect(dc, DY_PX1 + 10, y + 3, 12, 2, RGB(0, 0, 0));
+	SelectObject(dc, op);
+	SelectObject(dc, ob);
+}
+
+static void draw_dy_env(HDC dc) {
+	POINT p[4];
+	int xa, xp, xh, xr, yt, yb, k, manual = dy_auto_off(); /* green and filled when set by hand */
+	HGDIOBJ op, ob;
+
+	fill_rect(dc, DY_EX, DY_BY, DY_EW, 30, RGB(48, 48, 52));
+	text(dc, g_bold, RGB(255, 255, 255), DY_EX, DY_BY, DY_EW, 30, DT_CENTER | DT_VCENTER, "ENVELOPE");
+	fill_rect(dc, DY_EX, DY_BY + 34, DY_EW, DY_ENVH, RGB(0, 0, 0));
+	if (!dy_comp()) return;
+	for (k = 1; k < 8; k++)
+		fill_rect(dc, DY_EX + k * DY_EW / 8, DY_BY + 34, 1, DY_ENVH, RGB(36, 36, 40));
+	dy_env_pts(&xa, &xp, &xh, &xr, &yt, &yb);
+	p[0].x = xa; p[0].y = yb;
+	p[1].x = xp; p[1].y = yt;
+	p[2].x = xh; p[2].y = yt;
+	p[3].x = xr; p[3].y = yb;
+	op = SelectObject(dc, GetStockObject(NULL_PEN));
+	ob = SelectObject(dc, g_br_envg);
+	if (manual) Polygon(dc, p, 4);
+	SelectObject(dc, manual ? g_pen_envg : g_pen_env);
+	SelectObject(dc, GetStockObject(NULL_BRUSH));
+	Polyline(dc, p, 4);
+	fill_rect(dc, xp, DY_BY + 34, 1, DY_ENVH, RGB(150, 150, 156)); /* hold extent: full height, in front */
+	fill_rect(dc, xh, DY_BY + 34, 1, DY_ENVH, RGB(150, 150, 156));
+	SelectObject(dc, manual ? g_pen_hdl : g_pen_dyc_off);
+	Ellipse(dc, xa - 9, yb - 9, xa + 10, yb + 10);
+	Ellipse(dc, xh - 9, yt - 9, xh + 10, yt + 10);
+	Ellipse(dc, xr - 9, yb - 9, xr + 10, yb + 10);
+	SelectObject(dc, op);
+	SelectObject(dc, ob);
+}
+
+static void draw_dy_btns(HDC dc) {
+	static const char *const lab[6] = {"PEAK", "RMS", "OFF", "ON", "LIN", "LOG"};
+	RECT r;
+	int k, sel;
+
+	fill_rect(dc, DY_EX, DY_BY + 34 + DY_ENVH + 8, DY_EW, DY_BH - 34 - DY_ENVH - 8, C_EQBG);
+	if (!dy_comp()) return;
+	text(dc, g_font, RGB(200, 200, 205), DY_EX + 11, DY_BY + 34 + DY_ENVH + 8 + 8, 120, 20, DT_CENTER, "DETECTOR");
+	text(dc, g_font, RGB(200, 200, 205), DY_EX + DY_EW - 14 - 57 - 75, DY_BY + 34 + DY_ENVH + 8 + 8, 150, 20,
+			DT_CENTER, "AUTO ENV");
+	if (dy_auto_off())
+		text(dc, g_font, RGB(200, 200, 205), DY_EX + DY_EW / 2 - 75, DY_BY + 34 + DY_ENVH + 8 + 8, 150, 20,
+				DT_CENTER, "ENVELOPE");
+	for (k = 0; k < 6; k++) {
+		if (k >= 4 && !dy_auto_off()) break;
+		dy_btn_rect(k, &r);
+		sel = (k < 2) ? (g_dy_det == k) : (k < 4) ? (g_dyv_ok[9] && (int) (g_dyv[9] + 0.5f) == k - 2) : (g_dy_env == k - 4);
+		button(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, sel ? RGB(55, 105, 205) : RGB(64, 64, 68),
+				RGB(255, 255, 255), lab[k]);
+	}
+}
+
+static void draw_dy_read(HDC dc) {
+	COLORREF org = RGB(255, 190, 40), grn = RGB(60, 220, 100);
+
+	fill_rect(dc, EQ_X, EQ_RY, EQ_W, EQ_RH, C_EQBG);
+	if (!dy_comp()) return;
+	dy_slider(dc, DS_THR, RGB(255, 255, 255), 1);
+	dy_slider(dc, DS_RATIO, org, 1);
+	dy_slider(dc, DS_KNEE, org, 1);
+	dy_slider(dc, DS_ATT, grn, 1);
+	dy_slider(dc, DS_HLD, grn, 1);
+	dy_slider(dc, DS_REL, grn, 1);
+}
+
+static void draw_dyn(HDC dc, const RECT *dirty) {
+	RECT z, x;
+
+	fill_rect(dc, EQ_X - 6, EQ_Y - 4, EQ_W + 12, STRIP_BOT - EQ_Y + 4, C_EQBG);
+	SetBkMode(dc, TRANSPARENT);
+	dy_zone_rect(DZ_HEAD, &z);
+	if (IntersectRect(&x, dirty, &z)) draw_dy_head(dc);
+	dy_zone_rect(DZ_GRAPH, &z);
+	if (IntersectRect(&x, dirty, &z)) draw_dy_graph(dc);
+	dy_zone_rect(DZ_ENV, &z);
+	if (IntersectRect(&x, dirty, &z)) draw_dy_env(dc);
+	dy_zone_rect(DZ_BTN, &z);
+	if (IntersectRect(&x, dirty, &z)) draw_dy_btns(dc);
+	dy_zone_rect(DZ_READ, &z);
+	if (IntersectRect(&x, dirty, &z)) draw_dy_read(dc);
+}
+
+/* ---- mouse ----------------------------------------------------------------- */
+static int dy_slider_ok(int id) {
+	if (id == DS_KF || id == DS_KQ) return g_dsc_type > 0;
+	return dy_comp();
+}
+
+static int dy_hit(int x, int y, int *idx) {
+	RECT r, on, mdl, ks, kf, kso;
+	POINT p;
+	int k, xa, xp, xh, xr, yt, yb, ex[3], ey[3];
+
+	p.x = x;
+	p.y = y;
+	*idx = 0;
+	dy_head_rects(&on, &mdl, &ks, &kf, &kso);
+	if (PtInRect(&on, p)) return DH_ON;
+	if (PtInRect(&mdl, p)) return DH_MODEL;
+	if (PtInRect(&ks, p)) return DH_KSRC;
+	if (PtInRect(&kf, p)) return DH_KFILT;
+	if (PtInRect(&kso, p)) return DH_KSOLO;
+	for (k = 0; k < DS_N; k++) {
+		if (!dy_slider_ok(k)) continue;
+		dy_slider_rect(k, &r);
+		if (PtInRect(&r, p)) { *idx = k; return DH_SLIDER; }
+	}
+	if (!dy_comp()) return DH_NONE;
+	for (k = 0; k < 6; k++) {
+		if (k >= 4 && !dy_auto_off()) break;
+		dy_btn_rect(k, &r);
+		if (PtInRect(&r, p)) { *idx = k & 1; return k < 2 ? DH_DET : k < 4 ? DH_AUTO : DH_ENVSW; }
+	}
+	{
+		int dx = x - (DY_PX1 + 16), dy = y - dy_y(dy_getv(1, 0.0));
+		if (dx * dx + dy * dy <= 15 * 15) return DH_THR;
+	}
+	dy_env_pts(&xa, &xp, &xh, &xr, &yt, &yb);
+	ex[0] = xa; ey[0] = yb;
+	ex[1] = xh; ey[1] = yt;
+	ex[2] = xr; ey[2] = yb;
+	for (k = 2; k >= 0; k--) { /* the last (release) first: it sits on top when the shape is flat */
+		int dx = x - ex[k], dy = y - ey[k];
+		if (dx * dx + dy * dy <= 13 * 13) { *idx = k; return DH_ENV; }
+	}
+	return DH_NONE;
+}
+
+static void dy_put(int k, double v) {
+	set_dyp(k, (float) v);
+	g_dy_pend |= 1u << k;
+	g_dy_dragmask |= 1u << k;
+}
+
+static void dy_drag(int x, int y) {
+	RECT r;
+	int xa, xp, xh, xr, yt, yb;
+	double v, hmax = dy_hi(DS_HLD);
+
+	if (g_drag == DRAG_DYT) {
+		v = DY_DBMIN + (double) (DY_PY1 - y) * -DY_DBMIN / (DY_PY1 - DY_PY0);
+		v = qz(v, 0.5);
+		dy_put(1, v < -60.0 ? -60.0 : v > 0.0 ? 0.0 : v);
+	} else if (g_drag == DRAG_DYS) {
+		dy_slider_rect(g_dy_slider, &r);
+		dy_put(DY_SL[g_dy_slider].k, dy_frac2val(g_dy_slider, (double) (x - r.left) / (r.right - r.left)));
+	} else if (g_drag == DRAG_DYE) {
+		dy_env_pts(&xa, &xp, &xh, &xr, &yt, &yb);
+		if (g_dy_envh == 0) {
+			dy_put(5, dy_frac2val(DS_ATT, (double) (xp - x) / DY_ATT_PX));
+		} else if (g_dy_envh == 1) {
+			v = floor((double) (x - xp) / DY_HLD_PX * hmax + 0.5);
+			dy_put(6, v < 1.0 ? 1.0 : v > hmax ? hmax : v);
+		} else {
+			dy_put(7, dy_frac2val(DS_REL, (double) (x - xh) / DY_REL_PX));
+		}
+	}
+}
+
+static void dy_toggle_solo(void) {
+	int v = (g_dsc_solo == 1) ? 0 : 1;
+	wSetTokenInt(SRC[out_gid(g_out)].dsc_solo, v);
+	set_dsc_solo(v);
+}
+
+static void dy_send_str(wtoken t, const char *str) {
+	char b[S_STRINGS];
+	snprintf(b, sizeof b, "%s", str);
+	wSetTokenString(t, b);
+}
+
+static void dyn_click(int x, int y) {
+	int what, idx, k;
+	RECT on, mdl, ks, kf, kso;
+	const Src *o = &SRC[out_gid(g_out)];
+
+	what = dy_hit(x, y, &idx);
+	dy_head_rects(&on, &mdl, &ks, &kf, &kso);
+	switch (what) {
+	case DH_ON:
+		toggle_dyn();
+		break;
+	case DH_MODEL:
+		k = popup_pick(DY_MODELS, 32, g_dy_mdl, mdl.left, mdl.bottom);
+		if (k >= 0 && k != g_dy_mdl) {
+			dy_send_str(o->dyn_mdl, DY_MODELS[k]);
+			dy_clear_params(); /* the numbered parameters mean something else with another model */
+			set_dy_mdl(k);
+			g_dy_reread = 1;
+		}
+		break;
+	case DH_KSRC:
+		k = popup_pick(DSC_SRCS, 37, g_dsc_src, ks.left, ks.bottom);
+		if (k >= 0) {
+			dy_send_str(o->dsc_src, DSC_SRCS[k]);
+			set_dsc_src(k);
+		}
+		break;
+	case DH_KFILT:
+		k = popup_pick(DSC_TYPES, 5, g_dsc_type, kf.left, kf.bottom);
+		if (k >= 0) {
+			dy_send_str(o->dsc_type, k == 0 ? "OFF" : DSC_TYPES[k]);
+			set_dsc_type(k);
+		}
+		break;
+	case DH_KSOLO:
+		dy_toggle_solo();
+		break;
+	case DH_DET:
+		wSetTokenString(dy_tok(4), idx ? "RMS" : "PEAK");
+		set_dy_det(idx);
+		break;
+	case DH_ENVSW:
+		dy_send_str(dy_tok(8), idx ? "LOG" : "LIN");
+		set_dy_env(idx);
+		break;
+	case DH_AUTO:
+		dy_set_num(dy_tok(9), (float) idx);
+		set_dyp(9, (float) idx);
+		break;
+	case DH_SLIDER:
+		g_drag = DRAG_DYS;
+		g_dy_slider = idx;
+		SetCapture(g_wnd);
+		dy_drag(x, y);
+		break;
+	case DH_THR:
+		g_drag = DRAG_DYT;
+		SetCapture(g_wnd);
+		break;
+	case DH_ENV:
+		g_drag = DRAG_DYE;
+		g_dy_envh = idx;
+		SetCapture(g_wnd);
+		break;
+	default:
+		break;
+	}
+}
+
+/* double-click: gain to 0 dB, mix to 100 % */
+static void dyn_dblclick(int x, int y) {
+	int what, idx;
+	const Src *o = &SRC[out_gid(g_out)];
+
+	what = dy_hit(x, y, &idx);
+	if (what == DH_SLIDER && idx == DS_GAIN) {
+		set_dyp(DY_GAINK, 0.0f);
+		wSetTokenFloat(o->dyn_gain, 0.0f);
+	} else if (what == DH_SLIDER && idx == DS_MIX) {
+		set_dyp(DY_MIXK, 100.0f);
+		wSetTokenFloat(o->dyn_mix, 100.0f);
+	} else {
+		dyn_click(x, y); /* fast double-tap on a button */
+	}
+}
+
+/* ---- MIXER / OUTPUT EQ / OUTPUT DYN view ----------------------------------- */
+static const char *const VIEW_LBL[3] = {"VIEW: MIXER", "VIEW: OUTPUT EQ", "VIEW: OUTPUT DYN"};
+static const char *const VIEW_MENU[3] = {"MIXER", "OUTPUT EQ", "OUTPUT DYN"};
+
 static void paint(HWND hwnd) {
 	PAINTSTRUCT ps;
 	HDC dc;
@@ -1729,22 +3555,30 @@ static void paint(HWND hwnd) {
 	IntersectClipRect(g_mem, pr.left, pr.top, pr.right, pr.bottom);
 
 	fill_rect(g_mem, pr.left, pr.top, w, h, C_BG);
-	lx = (X_MARGIN + BANK_W + STRIP_X0 + 4) / 2 - 1; /* between the bank buttons and the first strip */
-	if (rect_hits(&pr, lx, STRIP_TOP, 2, STRIP_BOT - STRIP_TOP))
-		fill_rect(g_mem, lx, STRIP_TOP, 2, STRIP_BOT - STRIP_TOP, RGB(120, 118, 112));
-	for (i = 1; i * GROUP < g_nvis; i++) { /* group dividers */
-		int dx = src_x(i * GROUP) - GROUP_GAP / 2 - 1;
-		if (rect_hits(&pr, dx, STRIP_TOP, 2, STRIP_BOT - STRIP_TOP))
-			fill_rect(g_mem, dx, STRIP_TOP, 2, STRIP_BOT - STRIP_TOP, RGB(120, 118, 112));
+	if (g_view == VIEW_MIXER) {
+		lx = (X_MARGIN + BANK_W + STRIP_X0 + 4) / 2 - 1; /* between the bank buttons and the first strip */
+		if (rect_hits(&pr, lx, STRIP_TOP, 2, STRIP_BOT - STRIP_TOP))
+			fill_rect(g_mem, lx, STRIP_TOP, 2, STRIP_BOT - STRIP_TOP, RGB(120, 118, 112));
+		for (i = 1; i * GROUP < g_nvis; i++) { /* group dividers */
+			int dx = src_x(i * GROUP) - GROUP_GAP / 2 - 1;
+			if (rect_hits(&pr, dx, STRIP_TOP, 2, STRIP_BOT - STRIP_TOP))
+				fill_rect(g_mem, dx, STRIP_TOP, 2, STRIP_BOT - STRIP_TOP, RGB(120, 118, 112));
+		}
 	}
-	lx = out_x() - OUT_GAP / 2 - 1; /* sources | output */
+	lx = out_x() - OUT_GAP / 2 - 1; /* sources (or EQ) | output */
 	if (rect_hits(&pr, lx, STRIP_TOP, 3, STRIP_BOT - STRIP_TOP))
 		fill_rect(g_mem, lx, STRIP_TOP, 3, STRIP_BOT - STRIP_TOP, RGB(90, 88, 84));
 
-	for (i = 0; i < g_nvis; i++) {
-		int sx = src_x(i);
-		if (sx + STRIP_W < pr.left || sx > pr.right) continue;
-		draw_source(g_mem, i, &pr);
+	if (g_view == VIEW_EQ) {
+		draw_eq(g_mem, &pr);
+	} else if (g_view == VIEW_DYN) {
+		draw_dyn(g_mem, &pr);
+	} else {
+		for (i = 0; i < g_nvis; i++) {
+			int sx = src_x(i);
+			if (sx + STRIP_W < pr.left || sx > pr.right) continue;
+			draw_source(g_mem, i, &pr);
+		}
 	}
 	if (out_x() + STRIP_W >= pr.left && out_x() <= pr.right) draw_output(g_mem, &pr);
 
@@ -1777,6 +3611,15 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		g_pen_ind = CreatePen(PS_SOLID, 3, RGB(255, 255, 255));
 		g_br_knob_off = CreateSolidBrush(RGB(150, 150, 152)); /* knob driven by the console (pan link ON / REV) */
 		g_pen_ind_off = CreatePen(PS_SOLID, 3, RGB(205, 205, 207));
+		g_pen_curve = CreatePen(PS_SOLID, 2, RGB(255, 150, 20));
+		g_pen_curve_off = CreatePen(PS_SOLID, 2, RGB(120, 120, 124));
+		g_pen_hdl = CreatePen(PS_SOLID, 2, RGB(240, 240, 245));
+		g_pen_dyc = CreatePen(PS_SOLID, 2, RGB(140, 195, 255));
+		g_pen_dyc_off = CreatePen(PS_SOLID, 2, RGB(120, 120, 124));
+		g_pen_env = CreatePen(PS_SOLID, 2, RGB(150, 150, 156));
+		g_pen_envg = CreatePen(PS_SOLID, 3, RGB(40, 225, 90));
+		g_pen_ylw = CreatePen(PS_SOLID, 4, RGB(240, 190, 30));
+		g_br_envg = CreateSolidBrush(RGB(18, 70, 36));
 		g_font = mkfont(15, FW_NORMAL);
 		g_bold = mkfont(17, FW_BOLD);
 		g_small = mkfont(12, FW_NORMAL);
@@ -1797,11 +3640,13 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 			SendMessageA(g_outcb, CB_ADDSTRING, 0, (LPARAM) lbl);
 		}
 		SendMessage(g_outcb, CB_SETCURSEL, (WPARAM) g_out, 0);
-
+		g_viewbtn = make("BUTTON", "", BS_OWNERDRAW, X_MARGIN + 450, 12, 160, 28, hwnd, ID_VIEW);
 		for (k = 0; k < NBANK; k++)
 			g_bankbtn[k] = make("BUTTON", BANKS[k].label, BS_OWNERDRAW, X_MARGIN, bank_y(k), BANK_W,
 					H_BANK - 3, hwnd, ID_BANK0 + k);
 		update_bank_buttons();
+		if (PANEL_VIEW())
+			for (k = 0; k < NBANK; k++) ShowWindow(g_bankbtn[k], SW_HIDE);
 
 		g_status = make("STATIC", "Not connected", 0, X_MARGIN, Y_STATUS, 680, H_STATUS, hwnd, ID_STATUS);
 		return 0;
@@ -1835,10 +3680,21 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 	case WM_MOUSEMOVE:
 		if (g_drag != DRAG_NONE && (wp & MK_LBUTTON)) {
-			if (g_drag == DRAG_FDR) drag_fader((short) HIWORD(lp));
-			else                    drag_knob((short) HIWORD(lp));
+			if (g_drag == DRAG_FDR)       drag_fader((short) HIWORD(lp));
+			else if (g_drag == DRAG_KNOB) drag_knob((short) HIWORD(lp));
+			else if (g_drag == DRAG_EQH || g_drag == DRAG_EQS) eq_drag((short) LOWORD(lp), (short) HIWORD(lp));
+			else                          dy_drag((short) LOWORD(lp), (short) HIWORD(lp));
 		}
 		return 0;
+
+	case WM_MOUSEWHEEL: {
+		POINT pt;
+		pt.x = (short) LOWORD(lp);
+		pt.y = (short) HIWORD(lp);
+		ScreenToClient(hwnd, &pt);
+		eq_wheel(pt.x, pt.y, (short) HIWORD(wp));
+		return 0;
+	}
 
 	case WM_LBUTTONUP:
 	case WM_CAPTURECHANGED:
@@ -1851,6 +3707,12 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 	case WM_DRAWITEM: {
 		const DRAWITEMSTRUCT *di = (const DRAWITEMSTRUCT *) lp;
+		if (di->CtlID == ID_VIEW) {
+			int o = PANEL_VIEW();
+			button(di->hDC, 0, 0, di->rcItem.right, di->rcItem.bottom, o ? C_SOLO : C_DARK,
+					o ? RGB(0, 0, 0) : RGB(255, 255, 255), VIEW_LBL[g_view]);
+			return TRUE;
+		}
 		if (di->CtlID >= ID_BANK0 && di->CtlID < ID_BANK0 + (UINT) NBANK) {
 			int kk = (int) (di->CtlID - ID_BANK0), on = (kk == g_bank);
 			int off = (di->itemState & ODS_DISABLED) != 0;
@@ -1865,6 +3727,9 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	case WM_COMMAND:
 		if (LOWORD(wp) == ID_CONNECT) {
 			do_connect();
+		} else if (LOWORD(wp) == ID_VIEW && HIWORD(wp) == BN_CLICKED) {
+			set_view(popup_pick(VIEW_MENU, 3, g_view, X_MARGIN + 450, 40)); /* -1: menu dismissed */
+			SetFocus(hwnd);
 		} else if (LOWORD(wp) >= ID_BANK0 && LOWORD(wp) < ID_BANK0 + NBANK && HIWORD(wp) == BN_CLICKED) {
 			set_bank(LOWORD(wp) - ID_BANK0);
 		} else if (LOWORD(wp) == ID_OUT && HIWORD(wp) == CBN_SELCHANGE) {
@@ -1900,6 +3765,15 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		DeleteObject(g_pen_ind);
 		DeleteObject(g_br_knob_off);
 		DeleteObject(g_pen_ind_off);
+		DeleteObject(g_pen_curve);
+		DeleteObject(g_pen_curve_off);
+		DeleteObject(g_pen_hdl);
+		DeleteObject(g_pen_dyc);
+		DeleteObject(g_pen_dyc_off);
+		DeleteObject(g_pen_env);
+		DeleteObject(g_pen_envg);
+		DeleteObject(g_pen_ylw);
+		DeleteObject(g_br_envg);
 		PostQuitMessage(0);
 		Mainloop = 0;
 		return 0;
@@ -1914,7 +3788,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 static char g_opt_ip[S_STRINGS]; /* -i value, empty = search the network */
 
 static const char USAGE[] =
-		"Usage: wsends [-i <ip address>] [-p <sources>] [-o <output>] [-l <0/1>] [-h]\n\n"
+		"Usage: wsends [-i <ip address>] [-s <sources>] [-o <output>] [-l <0/1>] [-v <view>] [-h]\n\n"
 		"  -i  IP address of the WING (default: search the network)\n"
 		"  -s  sources shown at launch (default: ch1-12):\n"
 		"        ch1-8  ch9-16  ch17-24  ch25-32  ch33-40\n"
@@ -1923,7 +3797,8 @@ static const char USAGE[] =
 		"        bus1-8  bus9-16  bus1-16  main1-4\n"
 		"  -o  output at launch (default: bus1):\n"
 		"        bus1..bus16  mtx1..mtx8  main1..main4\n"
-		"  -l  0/1: output user choice unlocked/locked";
+		"  -l  0/1: output user choice unlocked/locked\n"
+		"  -v  view at launch: mixer (default), eq (EQ of the output) or dyn (dynamics of the output)";
 
 /* Lower case, without blanks: "CH 1-12" and "ch1-12" compare equal. */
 static void norm_name(const char *in, char *out, size_t n) {
@@ -1967,7 +3842,7 @@ static int find_output(const char *arg) {
 /* Returns 1 to go on, 0 to quit (help shown, or a bad option reported). */
 static int parse_args(void) {
 	int k, b;
-	char msg[512];
+	char msg[2048]; /* USAGE (about 700 bytes) + a user string cut to 64 */
 
 	for (k = 1; k < __argc; k++) {
 		const char *o = __argv[k], *v;
@@ -1979,11 +3854,11 @@ static int parse_args(void) {
 			MessageBoxA(NULL, USAGE, "wsends", MB_OK | MB_ICONINFORMATION);
 			return 0;
 		}
-		if (opt != 'i' && opt != 's' && opt != 'l' && opt != 'o') goto bad;
+		if (opt != 'i' && opt != 's' && opt != 'l' && opt != 'o' && opt != 'v') goto bad;
 		if (o[2]) v = o + 2;                        /* -i192.168.1.5 */
 		else if (k + 1 < __argc) v = __argv[++k];   /* -i 192.168.1.5 */
 		else {
-			snprintf(msg, sizeof msg, "Option %s needs a value.\n\n%s", o, USAGE);
+			snprintf(msg, sizeof msg, "Option %.64s needs a value.\n\n%s", o, USAGE);
 			MessageBoxA(NULL, msg, "wsends", MB_OK | MB_ICONERROR);
 			return 0;
 		}
@@ -1991,7 +3866,7 @@ static int parse_args(void) {
 			snprintf(g_opt_ip, sizeof g_opt_ip, "%s", v);
 		} else if (opt == 's') {
 			if ((b = find_bank(v)) < 0) {
-				snprintf(msg, sizeof msg, "Unknown sources \"%s\".\n\n%s", v, USAGE);
+				snprintf(msg, sizeof msg, "Unknown sources \"%.64s\".\n\n%s", v, USAGE);
 				MessageBoxA(NULL, msg, "wsends", MB_OK | MB_ICONERROR);
 				return 0;
 			}
@@ -2004,9 +3879,20 @@ static int parse_args(void) {
 				return 0;
 			}
 			g_lock = k;
+		} else if (opt == 'v') {
+			char a[16];
+			norm_name(v, a, sizeof a);
+			if (strcmp(a, "mixer") == 0)       g_view = VIEW_MIXER;
+			else if (strcmp(a, "eq") == 0 || strcmp(a, "output") == 0) g_view = VIEW_EQ;
+			else if (strcmp(a, "dyn") == 0)    g_view = VIEW_DYN;
+			else {
+				snprintf(msg, sizeof msg, "Unknown view \"%.64s\".\n\n%s", v, USAGE);
+				MessageBoxA(NULL, msg, "wsends", MB_OK | MB_ICONERROR);
+				return 0;
+			}
 		} else {
 			if ((b = find_output(v)) < 0) {
-				snprintf(msg, sizeof msg, "Unknown output \"%s\".\n\n%s", v, USAGE);
+				snprintf(msg, sizeof msg, "Unknown output \"%.64s\".\n\n%s", v, USAGE);
 				MessageBoxA(NULL, msg, "wsends", MB_OK | MB_ICONERROR);
 				return 0;
 			}
@@ -2015,7 +3901,7 @@ static int parse_args(void) {
 	}
 	return 1;
 bad:
-	snprintf(msg, sizeof msg, "Unknown argument \"%s\".\n\n%s", __argv[k], USAGE);
+	snprintf(msg, sizeof msg, "Unknown argument \"%.64s\".\n\n%s", __argv[k], USAGE);
 	MessageBoxA(NULL, msg, "wsends", MB_OK | MB_ICONERROR);
 	return 0;
 }
