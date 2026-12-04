@@ -51,9 +51,9 @@
  *          Pan knob grayed out and not editable while the pan link is ON or REV; it follows the console
  * v 0.1.2: Linked pan knob shows the channel's own pan (mirrored for REV), read from the console
  * v 0.2.0: MIXER / OUTPUT view button, EQ panel (STD model) for the output; -v option
- * v 0.3.0: OUTPUT DYN view (COMP / EXP); the view button opens a menu
  * v 0.2.1: (curve redrawn when MIX changes) EQ MIX 0..125 (curve scaled by the mix), graph +/-20 dB, tilt direction, no Q for shelves,
  *          BAND SOLO uses $SOLO (EQ SOLO button and $SOLOBD removed), new slider layout
+ * v 0.3.0: OUTPUT DYN view (COMP / EXP); the view button opens a menu
  */
 #include <windows.h>
 #include <stdio.h>
