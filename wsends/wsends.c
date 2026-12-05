@@ -901,7 +901,7 @@ static void read_eq(void) {
 	g_eq_loaded = 1;
 	if (wGetTokenIntTimed(SRC[og].eq_on, &v, RESYNC_WAIT_US) == WSUCCESS) set_eq_on(v ? 1 : 0);
 	if (wGetTokenIntTimed(SRC[og].eq_solo, &v, RESYNC_WAIT_US) == WSUCCESS) set_eq_solo(v ? 1 : 0);
-	if (!(g_drag == DRAG_EQS && g_eq_dragmask & 1u)
+	if (!(g_drag == DRAG_EQS && (g_eq_dragmask & 1u))
 			&& wGetTokenFloatTimed(SRC[og].eq_mix, &f, RESYNC_WAIT_US) == WSUCCESS) set_eq_mix(f);
 	buf[0] = '\0';
 	if (wGetTokenStringTimed(SRC[og].eq_mdl, buf, RESYNC_WAIT_US) == WSUCCESS) set_eq_mdl(eq_model_from_str(buf));
@@ -2335,14 +2335,47 @@ enum {EH_NONE, EH_ON, EH_MODEL, EH_SLIDER, EH_BAND, EH_BSOLO, EH_TYPE, EH_HANDLE
 static HPEN g_pen_curve, g_pen_curve_off, g_pen_hdl;
 static int g_eq_slider;                     /* slider being dragged */
 
+/* ---- parameter grids -------------------------------------------------------
+ * The numeric parameters of the console take their values on a grid: the range lo..hi is cut into n intervals
+ * of equal size (linear) or of equal ratio (logarithmic), that is n + 1 values. "301 steps" in the protocol
+ * document means n = 300. A slider position (0..1) and a value are converted with these functions, so that
+ * what is sent is always a value of the console's grid. */
+typedef struct {double lo, hi; int n; int is_log;} Grid;
+
+static double grid_frac(const Grid *g, double v) { /* value -> position 0..1 */
+	if (v < g->lo) v = g->lo;
+	if (v > g->hi) v = g->hi;
+	return g->is_log ? log(v / g->lo) / log(g->hi / g->lo) : (v - g->lo) / (g->hi - g->lo);
+}
+
+static double grid_val(const Grid *g, double f) { /* position 0..1 -> value of the nearest grid point */
+	int i;
+	if (f < 0.0) f = 0.0;
+	if (f > 1.0) f = 1.0;
+	i = (int) (f * g->n + 0.5); /* grid point 0 .. n */
+	f = (double) i / g->n;
+	return g->is_log ? g->lo * pow(g->hi / g->lo, f) : g->lo + (g->hi - g->lo) * f;
+}
+
+static double grid_snap(const Grid *g, double v) { /* the value of the grid nearest to v */
+	return grid_val(g, grid_frac(g, v));
+}
+
+static const Grid G_EQ_GAIN = {-15.0, 15.0, 300, 0};
+static const Grid G_EQ_Q    = {0.44, 10.0, 180, 1};
+static const Grid G_EQ_FLOW = {20.0, 2000.0, 640, 1};   /* low band frequency */
+static const Grid G_EQ_FMID = {20.0, 20000.0, 960, 1};  /* bands 1..6 */
+static const Grid G_EQ_FHIGH = {50.0, 20000.0, 832, 1}; /* high band */
+static const Grid G_EQ_TILT = {-6.0, 6.0, 48, 0};
+static const Grid G_EQ_MIX  = {0.0, EQ_MIXMAX, 125, 0};
+
+static const Grid *eq_fgrid(int b) {
+	return b == 0 ? &G_EQ_FLOW : b == 7 ? &G_EQ_FHIGH : &G_EQ_FMID;
+}
+
 /* parameter index (gain) of band b; frequency is +1, Q is +2 */
 static int band_g(int b) {
 	return b == 0 ? 1 : b == 7 ? 23 : 5 + 3 * (b - 1);
-}
-
-static void eq_frange(int b, double *lo, double *hi) {
-	*lo = (b == 7) ? 50.0 : 20.0;
-	*hi = (b == 0) ? 2000.0 : 20000.0;
 }
 
 static int eq_btype(int b) {
@@ -2352,10 +2385,6 @@ static int eq_btype(int b) {
 /* PEQ and SHV bands have a gain; the CUT / BW / BS / LR types do not */
 static int eq_has_gain(int b) {
 	return eq_btype(b) < 2;
-}
-
-static double qz(double v, double step) {
-	return (int) (v / step + (v >= 0 ? 0.5 : -0.5)) * step;
 }
 
 static int eq_fx(double f) {
@@ -2554,11 +2583,11 @@ static void draw_eq_head(HDC dc) {
 
 	eq_slider_rect(SL_MIX, &r);
 	snprintf(buf, sizeof buf, g_eq_mix_ok ? "%.0f %%" : "--", g_eq_mix);
-	eq_draw_slider(dc, &r, "MIX", buf, RGB(255, 255, 255), g_eq_mix / EQ_MIXMAX, 0, 1);
+	eq_draw_slider(dc, &r, "MIX", buf, RGB(255, 255, 255), grid_frac(&G_EQ_MIX, g_eq_mix), 0, 1);
 
 	eq_slider_rect(SL_TILT, &r);
 	snprintf(buf, sizeof buf, (std && g_eqv_ok[EQ_NP]) ? "%+.2f dB" : "--", g_eqv[EQ_NP]);
-	eq_draw_slider(dc, &r, "TILT", buf, RGB(255, 255, 255), (g_eqv[EQ_NP] + 6.0) / 12.0, 1, std);
+	eq_draw_slider(dc, &r, "TILT", buf, RGB(255, 255, 255), grid_frac(&G_EQ_TILT, g_eqv[EQ_NP]), 1, std);
 }
 
 static void draw_eq_bands(HDC dc) {
@@ -2588,7 +2617,6 @@ static void draw_eq_read(HDC dc) {
 	RECT r;
 	char lab[24], val[32];
 	int b = g_eq_band, gi = band_g(b), t;
-	double lo, hi;
 
 	fill_rect(dc, EQ_X, EQ_RY, EQ_W, EQ_RH, C_EQBG);
 	if (!eq_std()) return;
@@ -2599,25 +2627,24 @@ static void draw_eq_read(HDC dc) {
 		button(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, RGB(64, 64, 68), RGB(255, 255, 255),
 				t >= 0 ? EQ_TYPES[t] : "--");
 	}
-	eq_frange(b, &lo, &hi);
 
 	eq_slider_rect(SL_GAIN, &r);
 	snprintf(lab, sizeof lab, "GAIN %s", BAND_LBL[b]);
 	snprintf(val, sizeof val, g_eqv_ok[gi] ? "%.1f dB" : "--", g_eqv[gi]);
-	eq_draw_slider(dc, &r, lab, val, RGB(255, 255, 255), (g_eqv[gi] + 15.0) / 30.0, 1, eq_has_gain(b));
+	eq_draw_slider(dc, &r, lab, val, RGB(255, 255, 255), grid_frac(&G_EQ_GAIN, g_eqv[gi]), 1, eq_has_gain(b));
 
 	if (eq_has_q(b)) {
 		eq_slider_rect(SL_Q, &r);
 		snprintf(lab, sizeof lab, "Q %s", BAND_LBL[b]);
 		snprintf(val, sizeof val, g_eqv_ok[gi + 2] ? "%.2f" : "--", g_eqv[gi + 2]);
-		eq_draw_slider(dc, &r, lab, val, RGB(60, 220, 100), log(g_eqv[gi + 2] / 0.44) / log(10.0 / 0.44), 0, 1);
+		eq_draw_slider(dc, &r, lab, val, RGB(60, 220, 100), grid_frac(&G_EQ_Q, g_eqv[gi + 2]), 0, 1);
 	}
 
 	eq_slider_rect(SL_FREQ, &r);
 	snprintf(lab, sizeof lab, "FREQ %s", BAND_LBL[b]);
 	if (g_eqv_ok[gi + 1]) fmt_freq(g_eqv[gi + 1], val, sizeof val);
 	else                  snprintf(val, sizeof val, "--");
-	eq_draw_slider(dc, &r, lab, val, RGB(70, 140, 255), log(g_eqv[gi + 1] / lo) / log(hi / lo), 0, 1);
+	eq_draw_slider(dc, &r, lab, val, RGB(70, 140, 255), grid_frac(eq_fgrid(b), g_eqv[gi + 1]), 0, 1);
 }
 
 static void draw_eq_graph(HDC dc) {
@@ -2840,46 +2867,36 @@ static void eq_set_type(int side, int ti) {
 
 static void eq_drag(int x, int y) {
 	int b = g_eq_band, gi = band_g(b);
-	double lo, hi, f, g, frac;
+	double g, frac;
 	RECT r;
 
 	if (g_drag == DRAG_EQH) { /* band handle: frequency and gain */
-		eq_frange(b, &lo, &hi);
-		f = eq_xf(x);
-		if (f < lo) f = lo;
-		if (f > hi) f = hi;
-		eq_put(gi + 1, (float) qz(f, 0.1));
+		eq_put(gi + 1, (float) grid_snap(eq_fgrid(b), eq_xf(x)));
 		if (eq_has_gain(b)) {
-			g = eq_yg(y);
-			if (g > 15.0) g = 15.0;
-			if (g < -15.0) g = -15.0;
-			g = qz(g, 0.1);
-			if (g > -0.3 && g < 0.3) g = 0.0;
+			g = grid_snap(&G_EQ_GAIN, eq_yg(y));
+			if (g > -0.3 && g < 0.3) g = 0.0; /* a little sticky at 0 dB */
 			eq_put(gi, (float) g);
 		}
 	} else if (g_drag == DRAG_EQS) {
 		eq_slider_rect(g_eq_slider, &r);
 		frac = (double) (x - r.left) / (r.right - r.left);
-		if (frac < 0.0) frac = 0.0;
-		if (frac > 1.0) frac = 1.0;
 		switch (g_eq_slider) {
 		case SL_GAIN:
-			g = qz(-15.0 + 30.0 * frac, 0.1);
+			g = grid_val(&G_EQ_GAIN, frac);
 			if (g > -0.3 && g < 0.3) g = 0.0;
 			eq_put(gi, (float) g);
 			break;
 		case SL_Q:
-			eq_put(gi + 2, (float) qz(0.44 * pow(10.0 / 0.44, frac), 0.01));
+			eq_put(gi + 2, (float) grid_val(&G_EQ_Q, frac));
 			break;
 		case SL_FREQ:
-			eq_frange(b, &lo, &hi);
-			eq_put(gi + 1, (float) qz(lo * pow(hi / lo, frac), 0.1));
+			eq_put(gi + 1, (float) grid_val(eq_fgrid(b), frac));
 			break;
 		case SL_MIX:
-			eq_put_mix((float) qz(frac * EQ_MIXMAX, 1.0));
+			eq_put_mix((float) grid_val(&G_EQ_MIX, frac));
 			break;
 		default:
-			g = qz(-6.0 + 12.0 * frac, 0.25);
+			g = grid_val(&G_EQ_TILT, frac);
 			if (g > -0.2 && g < 0.2) g = 0.0;
 			eq_put(EQ_NP, (float) g);
 			break;
@@ -2953,10 +2970,8 @@ static void eq_wheel(int x, int y, int delta) {
 
 	if (g_view != VIEW_EQ || !g_connected || !eq_std() || !g_eqv_ok[gi + 2] || !eq_has_q(g_eq_band)) return;
 	if (x < EQ_X || x >= EQ_X + EQ_GW || y < EQ_GY || y >= EQ_RY + EQ_RH) return;
-	q = g_eqv[gi + 2] * pow(1.12, delta / 120.0);
-	if (q < 0.44) q = 0.44;
-	if (q > 10.0) q = 10.0;
-	set_eqp(gi + 2, (float) qz(q, 0.01));
+	q = grid_snap(&G_EQ_Q, g_eqv[gi + 2] * pow(1.12, delta / 120.0));
+	set_eqp(gi + 2, (float) q);
 	g_eq_pend |= 1u << (gi + 2);
 }
 
@@ -2980,11 +2995,13 @@ enum {DS_THR, DS_RATIO, DS_KNEE, DS_ATT, DS_HLD, DS_REL, DS_GAIN, DS_MIX, DS_KF,
 enum {DH_NONE, DH_ON, DH_MODEL, DH_KSRC, DH_KFILT, DH_KSOLO, DH_SLIDER, DH_DET, DH_AUTO, DH_THR, DH_ENV, DH_ENVSW};
 static const char *const DS_LBL[DS_N] = {"THRESHOLD", "RATIO", "KNEE", "ATTACK", "HOLD", "RELEASE", "GAIN", "MIX",
 		"KEY FREQ", "KEY Q"};
-typedef struct {int k, mode; double lo, hi, step;} DySl; /* mode: 0 linear, 1 logarithmic, 2 ratio list */
+/* list: the values are those of DY_RATIOS (the grid is then the index in the list, 0..16) */
+typedef struct {int k, list; Grid g;} DySl;
 static const DySl DY_SL[DS_N] = {
-	{1, 0, -60, 0, 0.5}, {2, 2, 0, 16, 1}, {3, 0, 0, 5, 1}, {5, 0, 0, 120, 1}, {6, 0, 1, 200, 1},
-	{7, 1, 4, 4000, 0}, {DY_GAINK, 0, -6, 12, 0.5}, {DY_MIXK, 0, 0, 100, 1}, {DY_SCFK, 1, 20, 20000, 0.1},
-	{DY_SCQK, 1, 0.44, 10, 0.01}};
+	{1, 0, {-60.0, 0.0, 120, 0}}, {2, 1, {0.0, 16.0, 16, 0}}, {3, 0, {0.0, 5.0, 5, 0}},
+	{5, 0, {0.0, 120.0, 120, 0}}, {6, 0, {1.0, 200.0, 199, 0}}, {7, 0, {4.0, 4000.0, 120, 1}},
+	{DY_GAINK, 0, {-6.0, 12.0, 36, 0}}, {DY_MIXK, 0, {0.0, 100.0, 100, 0}},
+	{DY_SCFK, 0, {20.0, 20000.0, 900, 1}}, {DY_SCQK, 0, {0.44, 10.0, 180, 1}}};
 static int g_dy_slider, g_dy_envh;          /* slider / envelope handle being dragged */
 static HPEN g_pen_dyc, g_pen_dyc_off, g_pen_env, g_pen_envg, g_pen_ylw;
 static HBRUSH g_br_envg;
@@ -2993,43 +3010,35 @@ static HBRUSH g_br_envg;
 #define DY_HLD_PX  70.0
 #define DY_REL_PX  160.0
 
+/* the grid of a slider; the hold of the expander goes up to 1000 ms (121 points) */
+static Grid dy_grid(int id) {
+	Grid g = DY_SL[id].g;
+	if (id == DS_HLD && dy_is_exp()) {
+		g.hi = 1000.0;
+		g.n = 120;
+	}
+	return g;
+}
+
 static double dy_hi(int id) {
-	return (id == DS_HLD && dy_is_exp()) ? 1000.0 : DY_SL[id].hi;
+	return dy_grid(id).hi;
 }
 
 static double dy_val2frac(int id, double v) {
-	double lo = DY_SL[id].lo, hi = dy_hi(id), f;
+	Grid g = dy_grid(id);
 	int k, best = 0;
 
-	if (DY_SL[id].mode == 1) {
-		f = (v > lo) ? log(v / lo) / log(hi / lo) : 0.0;
-	} else if (DY_SL[id].mode == 2) {
-		for (k = 1; k < 17; k++)
-			if (fabs(DY_RATIOS[k] - v) < fabs(DY_RATIOS[best] - v)) best = k;
-		f = best / 16.0;
-	} else {
-		f = (v - lo) / (hi - lo);
-	}
-	return f < 0.0 ? 0.0 : f > 1.0 ? 1.0 : f;
+	if (!DY_SL[id].list) return grid_frac(&g, v);
+	for (k = 1; k < 17; k++)
+		if (fabs(DY_RATIOS[k] - v) < fabs(DY_RATIOS[best] - v)) best = k;
+	return best / 16.0;
 }
 
 static double dy_frac2val(int id, double f) {
-	double lo = DY_SL[id].lo, hi = dy_hi(id), v;
+	Grid g = dy_grid(id);
 
-	if (f < 0.0) f = 0.0;
-	if (f > 1.0) f = 1.0;
-	if (DY_SL[id].mode == 2) return DY_RATIOS[(int) (f * 16.0 + 0.5)];
-	if (DY_SL[id].mode == 1) {
-		if (id == DS_REL) { /* 130 steps */
-			v = lo * pow(hi / lo, (int) (f * 129.0 + 0.5) / 129.0);
-			v = floor(v * 10.0 + 0.5) / 10.0;
-		} else {
-			v = qz(lo * pow(hi / lo, f), DY_SL[id].step);
-		}
-	} else {
-		v = qz(lo + f * (hi - lo), DY_SL[id].step);
-	}
-	return v < lo ? lo : v > hi ? hi : v;
+	if (!DY_SL[id].list) return grid_val(&g, f);
+	return DY_RATIOS[(int) (grid_val(&g, f) + 0.5)];
 }
 
 static void dy_fmt(int id, double v, char *b, size_t n) {
@@ -3157,7 +3166,7 @@ static void dy_dropbox(HDC dc, const RECT *r, const char *label, const char *val
 static void dy_slider(HDC dc, int id, COLORREF c, int enabled) {
 	RECT r;
 	char val[32];
-	double v = g_dyv_ok[DY_SL[id].k] ? g_dyv[DY_SL[id].k] : DY_SL[id].lo;
+	double v = g_dyv_ok[DY_SL[id].k] ? g_dyv[DY_SL[id].k] : DY_SL[id].g.lo;
 
 	dy_slider_rect(id, &r);
 	if (g_dyv_ok[DY_SL[id].k]) dy_fmt(id, v, val, sizeof val);
@@ -3190,9 +3199,50 @@ static void draw_dy_head(HDC dc) {
 			g_dsc_solo == 1 ? RGB(0, 0, 0) : RGB(255, 255, 255), "KEY SOLO");
 }
 
+/* Draw the transfer curve for the input levels lo .. hi (dB) with the current pen, clipped to the plot area:
+ * the parts whose output lies outside DY_DBMIN .. 0 dB are left out (the expander would otherwise draw a flat
+ * line along the bottom edge), and the line is cut where it crosses the edge. */
+static void dy_draw_curve(HDC dc, double lo, double hi, double step) {
+	POINT p[200];
+	int n = 0, first = 1, pin = 0;
+	double xi = lo, px = lo, py = 0.0;
+
+	for (;;) {
+		double yo = dy_out_db(xi);
+		int inside = (yo >= DY_DBMIN && yo <= 0.0);
+
+		if (!first && inside != pin) { /* the curve crosses an edge between the previous sample and this one */
+			double outv = inside ? py : yo;                /* the sample that is outside */
+			double yb = outv < DY_DBMIN ? DY_DBMIN : 0.0;  /* the edge it is beyond */
+			double t = (yb - py) / (yo - py);
+			if (n < 198) {
+				p[n].x = dy_x(px + t * (xi - px));
+				p[n].y = dy_y(yb);
+				n++;
+			}
+			if (!inside) { /* leaving the plot area: draw what we have */
+				if (n > 1) Polyline(dc, p, n);
+				n = 0;
+			}
+		}
+		if (inside && n < 198) {
+			p[n].x = dy_x(xi);
+			p[n].y = dy_y(yo);
+			n++;
+		}
+		pin = inside;
+		px = xi;
+		py = yo;
+		first = 0;
+		if (xi >= hi) break;
+		xi += step;
+		if (xi > hi) xi = hi;
+	}
+	if (n > 1) Polyline(dc, p, n);
+}
+
 static void draw_dy_graph(HDC dc) {
-	static POINT pts[160];
-	int db, np = 0, x, y, og = out_gid(g_out);
+	int db, y, og = out_gid(g_out);
 	char b[16];
 	HGDIOBJ op, ob;
 
@@ -3226,30 +3276,14 @@ static void draw_dy_graph(HDC dc) {
 		DrawTextA(dc, msg, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 		return;
 	}
-	for (x = DY_PX0; x <= DY_PX1 && np < 158; x += 3) {
-		y = dy_y(dy_out_db(DY_DBMIN + (double) (x - DY_PX0) * -DY_DBMIN / (DY_PX1 - DY_PX0)));
-		pts[np].x = x;
-		pts[np].y = y;
-		np++;
-	}
 	op = SelectObject(dc, g_dyn_on[og] == 1 ? g_pen_dyc : g_pen_dyc_off);
-	if (np > 1) Polyline(dc, pts, np);
+	dy_draw_curve(dc, DY_DBMIN, 0.0, 0.5);
 	if (g_dyn_on[og] == 1 && g_dy_hi > DY_DBMIN + 1.0) { /* the signal along the curve: yellow part, as on the console */
-		double lo = g_dy_lo, hi = g_dy_hi, xi;
-		static POINT yp[100];
-		int n = 0;
+		double lo = g_dy_lo, hi = g_dy_hi;
 		if (hi - lo < 3.0) lo = hi - 3.0;
 		if (lo < DY_DBMIN) lo = DY_DBMIN;
-		for (xi = lo; xi <= hi + 0.01 && n < 98; xi += 1.0) {
-			yp[n].x = dy_x(xi);
-			yp[n].y = dy_y(dy_out_db(xi));
-			n++;
-		}
-		yp[n].x = dy_x(hi);
-		yp[n].y = dy_y(dy_out_db(hi));
-		n++;
 		SelectObject(dc, g_pen_ylw);
-		if (n > 1) Polyline(dc, yp, n);
+		dy_draw_curve(dc, lo, hi, 1.0);
 	}
 	if (g_dyn_on[og] == 1 && g_dyn_key > NO_LEVEL + 1.0f) { /* raw reading of the meter and level drawn, to calibrate */
 		char kb[40];
@@ -3411,12 +3445,11 @@ static void dy_put(int k, double v) {
 static void dy_drag(int x, int y) {
 	RECT r;
 	int xa, xp, xh, xr, yt, yb;
-	double v, hmax = dy_hi(DS_HLD);
+	Grid gh = dy_grid(DS_HLD);
 
 	if (g_drag == DRAG_DYT) {
-		v = DY_DBMIN + (double) (DY_PY1 - y) * -DY_DBMIN / (DY_PY1 - DY_PY0);
-		v = qz(v, 0.5);
-		dy_put(1, v < -60.0 ? -60.0 : v > 0.0 ? 0.0 : v);
+		double v = DY_DBMIN + (double) (DY_PY1 - y) * -DY_DBMIN / (DY_PY1 - DY_PY0);
+		dy_put(1, grid_snap(&DY_SL[DS_THR].g, v));
 	} else if (g_drag == DRAG_DYS) {
 		dy_slider_rect(g_dy_slider, &r);
 		dy_put(DY_SL[g_dy_slider].k, dy_frac2val(g_dy_slider, (double) (x - r.left) / (r.right - r.left)));
@@ -3425,8 +3458,7 @@ static void dy_drag(int x, int y) {
 		if (g_dy_envh == 0) {
 			dy_put(5, dy_frac2val(DS_ATT, (double) (xp - x) / DY_ATT_PX));
 		} else if (g_dy_envh == 1) {
-			v = floor((double) (x - xp) / DY_HLD_PX * hmax + 0.5);
-			dy_put(6, v < 1.0 ? 1.0 : v > hmax ? hmax : v);
+			dy_put(6, grid_snap(&gh, (double) (x - xp) / DY_HLD_PX * gh.hi));
 		} else {
 			dy_put(7, dy_frac2val(DS_REL, (double) (x - xh) / DY_REL_PX));
 		}
