@@ -1,4 +1,4 @@
-# wsends v 0.1.0 - (c) 2026 - Patrick-Gilles Maillot
+# wsends v 0.3.0 - (c) 2026 - Patrick-Gilles Maillot
 
 A WING sends/monitors application you can use as a remote control tool for your monitor or in-ear mixing needs; It provides a selected output (which can be locked so the end-user doesn't mess up with someone else's monitor),  interfacing with a real console over the network (automatically finding the console), and providing fader, on/off, tap/post/grp, and when applicable, pan for all sends to the selected output. The user can therefore create and manage his/her own mix for in-ear or monitoring.
 WING banks can be selected from buttons situated on the left side of the application, adjusting the window size and optimize screen space use.
@@ -13,7 +13,7 @@ A **compiled version (Windows-x64)** can be found at https://drive.google.com/fi
 ```
 gcc -O3 -Wall -o wsends.exe wsends.c -L../wapi -lwapi -lws2_32 -lgdi32 -mwindows
 ```
-
+## Mixer panel
 ### Use
 
 **Launching** wsends can be done directly or through a command line with optional arguments:
@@ -51,3 +51,9 @@ What can feed what on the WING:
 
 ### Colors
 The scribble-strip colors use the console' scribble LED state and 18 color indices (RGB values sampled from the color table in the WING Remote Protocols document, p. 249).
+
+## EQ panel
+In addition to the **Mixer** panel, the user can manage all **EQ** parameters of the selected output channel. All changes/updates are bi-directional. This is currently valid only for the WING STD EQ model.
+
+## DYN panel
+In addition to the **Mixer**  and **EQ** panels, the user can manage all **DYN** (Compressor or Expander) parameters of the selected output channel. All changes/updates are bi-directional. This is currently valid only for the WING COMPRESSOR and WING EXPANDER DYN models.
