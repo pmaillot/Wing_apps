@@ -8,7 +8,7 @@ A **compiled version (Windows-x64)** can be found at https://drive.google.com/fi
 
 ### Build (MinGW-w64)
 
-`wsends.c` includes `../wapi/wapi.h` and `../wapi/wext.h`, so keep `wapi.h`, `wext.h` and `libwapi.a` in a `wapi` folder next to the `wpanel` folder, then from inside `wsends`:
+`wsends.c` includes `../wapi/wapi.h` and `../wapi/wext.h`, so keep `wapi.h`, `wext.h` and `libwapi.a` in a `wapi` folder next to the `wsends` folder, then from inside `wsends`:
 
 ```
 gcc -O3 -Wall -o wsends.exe wsends.c -L../wapi -lwapi -lws2_32 -lgdi32 -mwindows
