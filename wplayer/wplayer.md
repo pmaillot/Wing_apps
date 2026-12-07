@@ -1,6 +1,6 @@
 # wplayer v 1.5 - (c) 2021-2026 - Patrick-Gilles Maillot
 
-a Windows application to play audio data contained in the USB stick playlist, of from SD cards. 
+a Windows application to play audio data contained in the USB stick playlist, or from SD cards. 
 You select a source for the Player from the proposed list and just hit Play/Pause/Stop. 
 For USB, make sure a USB playlist is available for playing audio from USB.
 
