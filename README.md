@@ -37,7 +37,7 @@ A WING sends/monitors application you can use as a remote control tool for your 
 
 ## wplayer v 1.5 - (c) 2021-2026 - Patrick-Gilles Maillot
 
-a Windows application to play audio data contained in the USB stick playlist, of from SD cards. 
+a Windows application to play audio data contained in the USB stick playlist, or from SD cards. 
 You select a source for the Player from the proposed list and just hit Play/Pause/Stop. 
 For USB, make sure a USB playlist is available for playing audio from USB.
 You can navigate to the next or previous song in the USB or SD song/session list. 
