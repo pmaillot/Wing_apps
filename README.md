@@ -16,15 +16,47 @@ gcc -O3 -Wall -I<wapi include dir> -o <app>.exe <app>.c -L<wapi lib dir> -lwapi 
 ## wpanel v 0.1.6 - (c) 2026 - Patrick-Gilles Maillot
 A WING panel interface you can use as a remote surface or control tool for your mixing needs; It provides the standard WING strips in a computer window,  interfacing with a real console over the network (automatically finding the console), and providing pre/post fader meter/dyn/gate feedback as well as Select/Solo/Mute/Fader controls in both directions.
 WING banks can be selected, adjusting the application window size to minimize screen space use. FX controls are not part of the app at this time.
-<img width="2336" height="1018" alt="Screenshot 2026-12-02 162730" src="https://github.com/user-attachments/assets/b3b14b21-740f-4071-9dc8-3d6b35ac28d6" />
+<img width="100%" src="https://github.com/user-attachments/assets/b3b14b21-740f-4071-9dc8-3d6b35ac28d6" />
 
+<br />
 
 ## wsends v 0.3.0 - (c) 2026 - Patrick-Gilles Maillot
 A WING sends/monitors application you can use as a remote control tool for your monitor or in-ear mixing needs; It provides a selected output (which can be locked so the end-user doesn't mess up with someone else's monitor), interfacing with a real console over the network (automatically finding the console), and providing fader, on/off, tap/post/grp, and when applicable, pan for all sends to the selected output. The user can therefore create and manage his/her own mix for in-ear or monitoring. WING banks can be selected from buttons situated on the left side of the application, adjusting the window size and optimize screen space use. This application has been created with the help from ClaudeAI, using wapi; It intentionally shares many similarities with wpanel.
-<img width="2336" height="1018" alt="Screenshot 2026-12-04 195700" src="https://github.com/user-attachments/assets/cde4d8a8-4e69-4740-8263-f2e19e3c4702" />
-<img width="1678" height="1018" alt="Screenshot 2026-12-04 195854" src="https://github.com/user-attachments/assets/cc04fe4c-4d33-4d3d-a4ae-5e8c6c36af3c" />
-<img width="1678" height="1018" alt="Screenshot 2026-12-04 195906" src="https://github.com/user-attachments/assets/71133cbb-4ab6-4303-bd98-e619e1d21f6b" />
+<img width="100%" src="https://github.com/user-attachments/assets/cde4d8a8-4e69-4740-8263-f2e19e3c4702" />
+<table style="border: none">
+  <tbody style="border: none">
+    <tr style="border: none">
+      <td style="border: none"><img width="90%" src="https://github.com/user-attachments/assets/cc04fe4c-4d33-4d3d-a4ae-5e8c6c36af3c" /></td>
+      <td style="border: none"><img width="90%" src="https://github.com/user-attachments/assets/71133cbb-4ab6-4303-bd98-e619e1d21f6b" />
+</td>
+    </tr>
+  </tbody>
+</table>
 
+<br />
 
+## wplayer v 1.5 - (c) 2021-2026 - Patrick-Gilles Maillot
+
+a Windows application to play audio data contained in the USB stick playlist, of from SD cards. 
+You select a source for the Player from the proposed list and just hit Play/Pause/Stop. 
+For USB, make sure a USB playlist is available for playing audio from USB.
+You can navigate to the next or previous song in the USB or SD song/session list. 
+Note that for SD cards, the list circulates through 1st and last sessions, when it blocks at 1st song 
+or last song for USB stick. When playing SD card sessions, Random can be used to select a random 
+session within the available sessions.
+You can set/force the current starting point of the song by entering a value in seconds and pressing “From”. 
+If you enter a value in seconds right of “Loop” and press that button, the playing song will loop between 
+the two values (from and loop). The current counter (in seconds too) is given bottom left.
+This application has not been created with the help from any AI, but AI was used to get the GUI more 'trendy',
+with a dark mode.
+<table style="border: none">
+  <tbody style="border: none">
+    <tr style="border: none">
+      <td style="border: none"><img width="60%" src="https://github.com/user-attachments/assets/8a9f50bd-8321-48e2-be0b-97b44917ba08" /></td>
+      <td style="border: none"><img width="60%" src="https://github.com/user-attachments/assets/7781a3b0-5f02-45da-abca-fd74564b3d49" />
+</td>
+    </tr>
+  </tbody>
+</table>
 
 --------------------------------------------------------------------------------------
