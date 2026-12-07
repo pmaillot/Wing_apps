@@ -27,7 +27,7 @@
  *   output MTX n  : BUS, MAIN
  *   output MAIN n : CH, AUX, BUS
  *
- * OUTPUT view (button in the top bar, or -v output): the sources give way to the EQ of the
+ * OUTPUT EQ view (button in the top bar, or -v output): the sources give way to the EQ of the
  * output, 8 bands of the STD EQ model (L, 1..6, H): graph with draggable band handles, band
  * selection, gain / Q / frequency readouts and sliders, shelf / cut type for the L and H bands,
  * TILT, MIX (0..125), EQ ON and BAND SOLO. Other EQ models: ON, model, MIX and solos only.
@@ -51,9 +51,17 @@
  *          Pan knob grayed out and not editable while the pan link is ON or REV; it follows the console
  * v 0.1.2: Linked pan knob shows the channel's own pan (mirrored for REV), read from the console
  * v 0.2.0: MIXER / OUTPUT view button, EQ panel (STD model) for the output; -v option
- * v 0.2.1: (curve redrawn when MIX changes) EQ MIX 0..125 (curve scaled by the mix), graph +/-20 dB, tilt direction, no Q for shelves,
+ * v 0.2.1: EQ MIX 0..125 (curve scaled by the mix), graph +/-20 dB, tilt direction, no Q for shelves,
  *          BAND SOLO uses $SOLO (EQ SOLO button and $SOLOBD removed), new slider layout
  * v 0.3.0: OUTPUT DYN view (COMP / EXP); the view button opens a menu
+ *          -l 1 also grays out and disables the output list
+ *
+ * Code map (top to bottom): configuration and token families (Src, SFIELDS) - token table and
+ * event dispatch - layout and zones - state setters (set_*) - EQ state / read / flush - DYN state /
+ * read / flush - connection, reading, meters - actions and mouse - drawing and sprites - EQ panel -
+ * DYN panel - paint, window procedure, command line, WinMain.
+ * Conventions: g_* are globals; each value has a g_*_ok flag telling it has been read; changes go
+ * through set_* (store + invalidate the smallest zone); drags are coalesced and sent once per 20 ms tick.
  */
 #include <windows.h>
 #include <stdio.h>
@@ -135,6 +143,8 @@ static void add_family(int first, int count, Src a, Src b) {
 	}
 }
 
+/* Fill the SRC[] table: for every global id (CH, AUX, BUS, MAIN, MTX) the first token of each
+ * token family, derived from the wapi enum by constant strides (see add_family). */
 static void init_sources(void) {
 #define FAMILY(P, FIRST, COUNT) add_family(FIRST, COUNT, (Src)SFIELDS(P, 1), (Src)SFIELDS(P, 2))
 	FAMILY(CH, 0, 40);
@@ -192,10 +202,12 @@ static int send_tokens(int s, int o, SendTok *t) {
 	return 1;
 }
 
+/* Output number o (0-15 BUS, 16-23 MTX, 24-27 MAIN) -> global id used to index SRC[] and the g_* state arrays. */
 static int out_gid(int o) {
 	return o < 16 ? 48 + o : o < 24 ? 68 + (o - 16) : 64 + (o - 24);
 }
 
+/* Text shown for output o in the output list ("BUS 3", "MTX 2", "MAIN 1"). */
 static void out_label(int o, char *out, size_t n) {
 	if (o < 16)      snprintf(out, n, "BUS %d", o + 1);
 	else if (o < 24) snprintf(out, n, "MTX %d", o - 15);
@@ -221,6 +233,7 @@ static const char *const PLINK_STR[3] = {"OFF", "ON", "REV"};
 static const int PLINK_INT[3] = {0, 1, 2};
 static wtype g_ty_mode = I32, g_ty_plink = I32;
 
+/* Case-insensitive string equality (ASCII only). */
 static int str_ieq(const char *a, const char *b) {
 	for (; *a && *b; a++, b++) {
 		char x = (char) ((*a >= 'a' && *a <= 'z') ? *a - 32 : *a);
@@ -230,6 +243,7 @@ static int str_ieq(const char *a, const char *b) {
 	return *a == *b;
 }
 
+/* Decode a 3-value enum that the console may report as a string or as an int; returns its index or -1. */
 static int dec_enum(int is_str, const char *sv, int iv, const char *const *strs, const int *ints) {
 	int k;
 	for (k = 0; k < 3; k++)
@@ -237,6 +251,7 @@ static int dec_enum(int is_str, const char *sv, int iv, const char *const *strs,
 	return -1;
 }
 
+/* Read an enum token (string or int, depending on its type) and return its index in strs[]/ints[]. */
 static int read_enum(wtoken tok, wtype ty, const char *const *strs, const int *ints) {
 	char buf[S_STRINGS];
 	int v;
@@ -249,6 +264,7 @@ static int read_enum(wtoken tok, wtype ty, const char *const *strs, const int *i
 	return dec_enum(0, NULL, v, strs, ints);
 }
 
+/* Write index k of an enum token in the form (string or int) the token expects. */
 static void write_enum(wtoken tok, wtype ty, int state, const char *const *strs, const int *ints) {
 	char buf[S_STRINGS];
 	if (ty == S32) {
@@ -263,7 +279,7 @@ static void write_enum(wtoken tok, wtype ty, int state, const char *const *strs,
 enum {F_SON, F_SLVL, F_SPRE, F_SMODE, F_SPAN, F_SPLINK, F_CPAN, /* send fields (id = source); F_CPAN: the source's own pan */
 	F_NAME, F_COL, F_LED, F_CCOL,                           /* scribble (source or output) */
 	F_MUTE, F_FDR, F_DYN,                                   /* output strip                */
-	F_EQON, F_EQMDL, F_EQMIX, F_EQSOLO, F_EQP,  /* output EQ (F_EQP: id = parameter number) */
+	F_EQON, F_EQMDL, F_EQMIX, F_EQSOLO, F_EQP,              /* output EQ (F_EQP: id = parameter number) */
 	F_DYMDL, F_DYMIX, F_DYGAIN, F_DYP, F_DSC};              /* output dynamics (F_DYP: id = DYN_n, F_DSC: id = key item) */
 typedef struct {
 	int tok;
@@ -274,17 +290,20 @@ typedef struct {
 static TokEnt g_tt[1280];
 static int g_ntt;
 
+/* qsort comparator for the token table: ascending token number. */
 static int tt_sort_cmp(const void *a, const void *b) {
 	const TokEnt *x = (const TokEnt*) a, *y = (const TokEnt*) b;
 	if (x->tok != y->tok) return x->tok < y->tok ? -1 : 1;
 	return x->prio - y->prio;
 }
 
+/* bsearch comparator for the token table: finds an incoming event token. */
 static int tt_find_cmp(const void *a, const void *b) {
 	int x = ((const TokEnt*) a)->tok, y = ((const TokEnt*) b)->tok;
 	return x < y ? -1 : x > y ? 1 : 0;
 }
 
+/* Append (token, kind, id) to the dispatch table; handle_event() looks events up in it. */
 static void tt_add(int *n, wtoken tok, int id, int f) {
 	if (tok == 0 || *n >= (int) (sizeof g_tt / sizeof g_tt[0])) return;
 	g_tt[*n].tok = (int) tok;
@@ -369,7 +388,7 @@ static const Bank BANKS[] = {
 #define EQ_BANDW     100
 #define EQ_BH        34
 #define EQ_BPITCH    38
-#define EQ_RH        56                       /* readouts row (type, gain, Q, freq) */
+#define EQ_RH        56             /* readouts row (type, gain, Q, freq) */
 #define EQ_RY        (STRIP_BOT - 2 - EQ_RH)
 #define EQ_GX        EQ_X
 #define EQ_GY        (EQ_Y + EQ_HEAD_H + 6)
@@ -478,6 +497,7 @@ static int pan_locked(int s) {
 /* Pan shown by the knob of source s, and whether it is known. Linked ON: the channel's pan;
  * linked REV: the same, mirrored (set PAN_REV_MIRROR to 0 if the console does not mirror it). */
 #define PAN_REV_MIRROR 1
+/* Pan to show on a send knob: the channel's own pan when the link is ON/REV (mirrored for REV), else the send pan. */
 static int knob_value(int s, float *pan) {
 	if (pan_locked(s) && g_cpan_ok[s]) {
 		*pan = (g_splink[s] == 2 && PAN_REV_MIRROR) ? -g_cpan[s] : g_cpan[s];
@@ -530,6 +550,8 @@ static volatile LONG g_mrun;
 static volatile LONG g_mlen;      /* bytes of meter data waiting in mBuf, 0 = free */
 static unsigned char mBuf[2048];
 
+/* Background thread: receives the UDP meter datagrams and posts WM_METERS to the UI thread.
+ * It only copies the frame into mBuf; all parsing and drawing happen on the UI thread. */
 static DWORD WINAPI meter_thread(LPVOID arg) {
 	unsigned char scratch[2048];
 	DWORD last_renew = GetTickCount();
@@ -557,6 +579,7 @@ static DWORD WINAPI meter_thread(LPVOID arg) {
 	return 0;
 }
 
+/* Ask the meter thread to stop and wait for it. */
 static void stop_meter_thread(void) {
 	if (g_mthread) {
 		g_mrun = 0;
@@ -567,6 +590,7 @@ static void stop_meter_thread(void) {
 	InterlockedExchange(&g_mlen, 0);
 }
 
+/* Start the meter thread (once the console accepted our meter UDP port). */
 static void start_meter_thread(void) {
 	stop_meter_thread();
 	g_mrun = 1;
@@ -579,16 +603,19 @@ static int src_x(int i) {
 	return STRIP_X0 + i * STRIP_W + (i / GROUP) * GROUP_GAP;
 }
 
+/* X of the output strip: right of the EQ/DYN panel in panel views, right of the last source otherwise. */
 static int out_x(void) {
 	int n = g_nvis > 0 ? g_nvis : 1;
 	if (PANEL_VIEW()) return EQ_X + EQ_W + OUT_GAP;
 	return src_x(n - 1) + STRIP_W + OUT_GAP;
 }
 
+/* X of strip i (a source index, or IDX_OUT for the output strip). */
 static int strip_x(int i) {
 	return i == IDX_OUT ? out_x() : src_x(i);
 }
 
+/* Width of the client area needed by the current view. */
 static int client_width(void) {
 	int w = out_x() + X_BTN + W_BTN + RIGHT_PAD;
 	return w < X_MARGIN + 450 + 160 + RIGHT_PAD ? X_MARGIN + 450 + 160 + RIGHT_PAD : w; /* room for the top bar */
@@ -603,6 +630,7 @@ static int bank_y(int k) {
 	return y;
 }
 
+/* Resize the window to the current view and move/show/hide the child controls (bank buttons...). */
 static void apply_layout(void) {
 	DWORD style = (DWORD) GetWindowLong(g_wnd, GWL_STYLE);
 	int cw = client_width();
@@ -614,6 +642,7 @@ static void apply_layout(void) {
 	InvalidateRect(g_wnd, NULL, FALSE);
 }
 
+/* Show a message in the status bar. */
 static void set_status(const char *msg) {
 	SetWindowTextA(g_status, msg);
 }
@@ -621,6 +650,7 @@ static void set_status(const char *msg) {
 /* ---- zones: repaint only what changed ----------------------------------- */
 enum {ZV_SCRIB, ZV_ON, ZV_PRE, ZV_PAN, ZV_PMODE, ZV_FDR, ZV_METER, ZV_MUTE};
 
+/* Rectangle of a zone (ZV_*) of strip i: scribble, meter, buttons, fader... Used for painting and invalidation. */
 static void zone_rect(int i, int zone, RECT *r) {
 	int sx = strip_x(i), bx = sx + X_BTN;
 
@@ -660,6 +690,7 @@ static void zone_rect(int i, int zone, RECT *r) {
 	}
 }
 
+/* Ask Windows to repaint only one zone of one strip (zone invalidation keeps repaints cheap). */
 static void invalidate_zone_i(int i, int zone) {
 	RECT r;
 	zone_rect(i, zone, &r);
@@ -676,11 +707,13 @@ static int idx_of(int g) {
 	return -1;
 }
 
+/* Same, from a global id; does nothing if that source is not on screen. */
 static void inv_gid(int g, int zone) {
 	int i = idx_of(g);
 	if (i >= 0) invalidate_zone_i(i, zone);
 }
 
+/* Repaint the whole client area. */
 static void invalidate_all(void) {
 	RECT r = {0, STRIP_TOP, client_width(), STRIP_BOT + 2};
 	InvalidateRect(g_wnd, &r, FALSE);
@@ -691,6 +724,8 @@ static void set_mute(int g, int v) {
 	if (g_mute[g] != v) { g_mute[g] = v; inv_gid(g, ZV_MUTE); }
 }
 static void inv_dyn(int zones);
+/* State setters (set_*): store the value in the g_* mirror and invalidate the zone only if it changed.
+ * Every update, from the user or from a console event, goes through one of them. */
 static void set_dyn_on(int g, int v) {
 	if (g_dyn_on[g] != v) { g_dyn_on[g] = v; inv_gid(g, ZV_METER); inv_dyn(3 /* DZ_HEAD | DZ_GRAPH */); }
 }
@@ -806,6 +841,7 @@ static unsigned g_eq_pend, g_eq_dragmask;   /* parameters to send / being dragge
 
 enum {EZ_HEAD = 1, EZ_GRAPH = 2, EZ_BANDS = 4, EZ_READ = 8};
 
+/* Rectangle of a zone (EZ_*) of the EQ panel. */
 static void eq_zone_rect(int z, RECT *r) {
 	switch (z) {
 	case EZ_HEAD:  SetRect(r, EQ_X, EQ_Y, EQ_X + EQ_W, EQ_Y + EQ_HEAD_H); break;
@@ -827,14 +863,17 @@ static void inv_eq(int zones) {
 		}
 }
 
+/* 1 when the output EQ is in the STD model (the only one with the 8-band editor). */
 static int eq_std(void) {
 	return g_eq_mdl == 0;
 }
 
+/* Token of EQ parameter k (1..27) of the current output: first EQ token + k - 1 (constant stride). */
 static wtoken eq_tok(int k) {
 	return (wtoken) ((int) SRC[out_gid(g_out)].eq1 + k - 1);
 }
 
+/* EQ state setters: store + invalidate only when the value changed. */
 static void set_eq_on(int v) {
 	if (g_eq_on != v) { g_eq_on = v; inv_eq(EZ_HEAD | EZ_GRAPH); }
 }
@@ -860,6 +899,7 @@ static void set_eqt(int side, int v) {
 	if (g_eqt[side] != v) { g_eqt[side] = v; inv_eq(EZ_GRAPH | EZ_BANDS | EZ_READ); }
 }
 
+/* Forget all EQ parameters (output changed or disconnected). */
 static void eq_clear_params(void) {
 	int k;
 	for (k = 0; k <= EQ_NP; k++) { g_eqv_ok[k] = 0; g_eqv[k] = 0; }
@@ -886,6 +926,7 @@ static int eq_type_from_str(const char *s) {
 	return -1;
 }
 
+/* EQ model name from the console ("STD", "SOUL"...) -> index in EQ_MODELS, or -1. */
 static int eq_model_from_str(const char *s) {
 	int k;
 	for (k = 0; k < 7; k++)
@@ -893,6 +934,7 @@ static int eq_model_from_str(const char *s) {
 	return -1;
 }
 
+/* Read the whole EQ (node tokens, then the 27 STD parameters) of the current output from the console. */
 static void read_eq(void) {
 	int og = out_gid(g_out), v, k;
 	float f;
@@ -901,7 +943,7 @@ static void read_eq(void) {
 	g_eq_loaded = 1;
 	if (wGetTokenIntTimed(SRC[og].eq_on, &v, RESYNC_WAIT_US) == WSUCCESS) set_eq_on(v ? 1 : 0);
 	if (wGetTokenIntTimed(SRC[og].eq_solo, &v, RESYNC_WAIT_US) == WSUCCESS) set_eq_solo(v ? 1 : 0);
-	if (!(g_drag == DRAG_EQS && (g_eq_dragmask & 1u))
+	if (!(g_drag == DRAG_EQS && g_eq_dragmask & 1u)
 			&& wGetTokenFloatTimed(SRC[og].eq_mix, &f, RESYNC_WAIT_US) == WSUCCESS) set_eq_mix(f);
 	buf[0] = '\0';
 	if (wGetTokenStringTimed(SRC[og].eq_mdl, buf, RESYNC_WAIT_US) == WSUCCESS) set_eq_mdl(eq_model_from_str(buf));
@@ -988,6 +1030,7 @@ enum {DZ_HEAD = 1, DZ_GRAPH = 2, DZ_ENV = 4, DZ_BTN = 8, DZ_READ = 16};
 #define DY_EW      (EQ_W - DY_GW - 8)
 #define DY_ENVH    196
 
+/* Rectangle of a zone (DZ_*) of the DYN panel. */
 static void dy_zone_rect(int z, RECT *r) {
 	switch (z) {
 	case DZ_HEAD:  SetRect(r, EQ_X, EQ_Y, EQ_X + EQ_W, EQ_Y + DY_HEAD_H); break;
@@ -998,6 +1041,7 @@ static void dy_zone_rect(int z, RECT *r) {
 	}
 }
 
+/* Invalidate zones (DZ_* mask) of the DYN panel. */
 static void inv_dyn(int zones) {
 	RECT r;
 	int z;
@@ -1009,18 +1053,22 @@ static void inv_dyn(int zones) {
 		}
 }
 
+/* 1 when the dynamics model is COMP or EXP (the only ones this panel edits). */
 static int dy_comp(void) {
 	return g_dy_mdl == DY_COMP || g_dy_mdl == DY_EXP;
 }
 
+/* 1 when the model is the expander. */
 static int dy_is_exp(void) {
 	return g_dy_mdl == DY_EXP;
 }
 
+/* Token of dynamics parameter k (1..9) of the current output: first DYN token + k - 1. */
 static wtoken dy_tok(int k) {
 	return (wtoken) ((int) SRC[out_gid(g_out)].dyn1 + k - 1);
 }
 
+/* DYN state setters: store + invalidate only when the value changed. */
 static void set_dy_mdl(int v) {
 	if (g_dy_mdl != v) { g_dy_mdl = v; inv_dyn(DZ_HEAD | DZ_GRAPH | DZ_ENV | DZ_BTN | DZ_READ); }
 }
@@ -1056,6 +1104,7 @@ static void set_dsc_solo(int v) {
 	if (g_dsc_solo != v) { g_dsc_solo = v; inv_dyn(DZ_HEAD); }
 }
 
+/* Forget all DYN parameters (output changed or disconnected). */
 static void dy_clear_params(void) {
 	int k;
 	for (k = 0; k <= DY_NK; k++) { g_dyv_ok[k] = 0; g_dyv[k] = 0; }
@@ -1063,6 +1112,7 @@ static void dy_clear_params(void) {
 	g_dy_pend = g_dy_dragmask = 0;
 }
 
+/* Reset the DYN state when the output changes. */
 static void reset_dyn(void) {
 	dy_clear_params();
 	g_dy_mdl = g_dsc_type = g_dsc_src = g_dsc_solo = -1;
@@ -1071,6 +1121,7 @@ static void reset_dyn(void) {
 	inv_dyn(DZ_HEAD | DZ_GRAPH | DZ_ENV | DZ_BTN | DZ_READ);
 }
 
+/* Index of string s in a table of names (case-insensitive), or -1. */
 static int name_index(const char *const *tab, int n, const char *s) {
 	int k;
 	for (k = 0; k < n; k++)
@@ -1078,10 +1129,12 @@ static int name_index(const char *const *tab, int n, const char *s) {
 	return -1;
 }
 
+/* DYN model name from the console -> internal model index, or -1. */
 static int dy_model_from_str(const char *s) {
 	return name_index(DY_MODELS, 32, s);
 }
 
+/* Side-chain filter type name from the console -> index, or -1. */
 static int dsc_type_from_str(const char *s) {
 	if (s && str_ieq(s, "OFF")) return 0;
 	return name_index(DSC_TYPES, 5, s);
@@ -1097,6 +1150,7 @@ static int dy_get_num(wtoken t, float *f) {
 	return 1;
 }
 
+/* Write a numeric parameter: float for float tokens, rounded int for integer tokens. */
 static void dy_set_num(wtoken t, float f) {
 	if (wGetType(t) == F32) wSetTokenFloat(t, f);
 	else                    wSetTokenInt(t, (int) (f + 0.5f));
@@ -1194,6 +1248,7 @@ static int bank_valid(int b, int o) {
 	return 0;
 }
 
+/* Rebuild g_vis[]: the sources of the current bank that can feed the current output. */
 static void rebuild_vis(void) {
 	SendTok t;
 	int k;
@@ -1208,6 +1263,7 @@ static void rebuild_vis(void) {
 	}
 }
 
+/* If the current bank cannot feed the new output, switch to the first one that can. */
 static void pick_valid_bank(void) {
 	int k;
 	if (bank_valid(g_bank, g_out)) return;
@@ -1217,6 +1273,7 @@ static void pick_valid_bank(void) {
 		if (bank_valid(k, g_out)) { g_bank = k; return; }
 }
 
+/* Enable/gray/check the bank buttons according to the output and bank. */
 static void update_bank_buttons(void) {
 	int k;
 	for (k = 0; k < NBANK; k++)
@@ -1226,6 +1283,8 @@ static void update_bank_buttons(void) {
 		}
 }
 
+/* Build the sorted token table that maps incoming events to what they update
+ * (source field, output field, EQ/DYN parameter). Rebuilt whenever the output changes. */
 static void build_token_table(void) {
 	int s, n = 0, i, j, og = out_gid(g_out);
 	SendTok t;
@@ -1287,12 +1346,14 @@ static void disconnect(const char *why) {
 	set_status(why);
 }
 
+/* Read the colour of source g from the console. */
 static void refresh_col(int g) {
 	int v;
 	if (wGetTokenIntTimed(SRC[g].dcol, &v, RESYNC_WAIT_US) == WSUCCESS) set_col(g, v);
 	if (wGetTokenIntTimed(SRC[g].led, &v, RESYNC_WAIT_US) == WSUCCESS) set_led(g, v ? 1 : 0);
 }
 
+/* Read the name of source g from the console. */
 static void refresh_name(int g) {
 	char buf[S_STRINGS];
 	if (wGetTokenStringTimed(SRC[g].dname, buf, RESYNC_WAIT_US) == WSUCCESS) set_name(g, buf);
@@ -1305,6 +1366,7 @@ static void read_scribble(int g) {
 	refresh_col(g);
 }
 
+/* Read everything about the output strip (name, colour, fader, mute, DYN state) from the console. */
 static void read_output(void) {
 	int og = out_gid(g_out), v;
 	float f;
@@ -1395,14 +1457,17 @@ static int eval_meters_bits(void) {
 	return 1;
 }
 
+/* Signed big-endian 16-bit value from a meter datagram. */
 static int be16(const unsigned char *p) {
 	return (short) ((p[0] << 8) | p[1]);
 }
 
+/* Number of lit LEDs for a level in dB (thresholds -60,-30,-18,-12,-6,clip). */
 static inline int led_count(float db) {
 	return (db >= -60.0f) + (db >= -30.0f) + (db >= -18.0f) + (db >= -12.0f) + (db >= -6.0f) + (db >= CLIP_DB);
 }
 
+/* Width in pixels (0..35) of the gain-reduction bar for gr dB, full scale = "full" dB. */
 static inline int gr_px(float gr, float full) {
 	int w = (int) (gr / full * 35.0f + 0.5f);
 	return w > 35 ? 35 : w < 0 ? 0 : w;
@@ -1542,14 +1607,18 @@ static int ev_int(const wTV *e) {
 	return e->type == F32 ? (int) e->d.fdata : e->d.idata;
 }
 
+/* Event value as float, whatever its wire type. */
 static float ev_float(const wTV *e) {
 	return e->type == I32 ? (float) e->d.idata : e->d.fdata;
 }
 
+/* Event value as enum index (string or int on the wire). */
 static int ev_enum(const wTV *e, const char *const *strs, const int *ints) {
 	return e->type == S32 ? dec_enum(1, e->d.sdata, 0, strs, ints) : dec_enum(0, NULL, ev_int(e), strs, ints);
 }
 
+/* Apply one console event: look the token up in the table and update the matching state.
+ * Event tokens never cause a write back, so no feedback loop. */
 static void handle_event(const wTV *e) {
 	TokEnt key, *t;
 	int s, v;
@@ -1658,6 +1727,8 @@ static void flush_drag(void) {
 }
 
 static wTV g_tv[MAX_EVENTS];
+/* Run once per tick of the main loop: flush coalesced drag writes (fader, EQ, DYN), re-read if asked,
+ * fetch and handle console events, resynchronize on overflow, and refresh the meters. */
 static void pump_events(void) {
 	int n, k, g, i;
 
@@ -1736,6 +1807,7 @@ static void toggle_mute(void) {
 	set_mute(og, muted ? 0 : 1);
 }
 
+/* Toggle the output DYN on/off (also sent to the console). */
 static void toggle_dyn(void) {
 	int og = out_gid(g_out);
 	int on = (g_dyn_on[og] == 1) ? 0 : 1;
@@ -1743,6 +1815,7 @@ static void toggle_dyn(void) {
 	set_dyn_on(og, on);
 }
 
+/* Toggle the ON state of the send shown on strip i. */
 static void toggle_send_on(int i) {
 	SendTok t;
 	int s = g_vis[i], on = (g_son[s] == 1) ? 0 : 1;
@@ -1796,6 +1869,7 @@ static int strip_fader(int i, float *db) {
 	return g_slvl_ok[g_vis[i]];
 }
 
+/* Update the displayed fader of strip i (not sent). */
 static void apply_fader(int i, float db) {
 	if (i == IDX_OUT) set_fdr(out_gid(g_out), db);
 	else              set_slvl(g_vis[i], db);
@@ -1813,6 +1887,7 @@ static void send_fader(int i, double db) {
 	apply_fader(i, (float) db);
 }
 
+/* Immediately send and display a pan value (used for double-click = center). */
 static void send_pan(int i, float pan) {
 	SendTok t;
 	if (!send_tokens(g_vis[i], g_out, &t) || !t.pan) return;
@@ -1867,6 +1942,7 @@ static void dy_drag(int x, int y);
 /* ---- mouse hit-testing --------------------------------------------------- */
 enum {Z_NONE, Z_ON, Z_PRE, Z_KNOB, Z_PMODE, Z_FDR, Z_OMUTE, Z_ODYN};
 
+/* Which strip and which control (Z_*) is under the mouse pointer; returns the strip index or -1. */
 static int hit(int x, int y, int *zone) {
 	int n, i;
 	*zone = Z_NONE;
@@ -1892,6 +1968,8 @@ static int hit(int x, int y, int *zone) {
 	return -1;
 }
 
+/* Left button down: route to the panel (EQ/DYN) or act on the control under the mouse;
+ * fader and knob start a drag with the mouse captured. */
 static void click(int x, int y) {
 	int zone, i;
 
@@ -1958,6 +2036,7 @@ static void dblclick(int x, int y) {
 	else                     click(x, y); /* fast double-tap on a button */
 }
 
+/* Finish any drag: flush pending values and release the mouse capture. */
 static void end_drag(void) {
 	if (g_drag != DRAG_NONE) {
 		flush_drag();
@@ -1980,6 +2059,7 @@ static void refresh_view(void) {
 	SendMessage(g_wnd, WM_SETREDRAW, TRUE, 0);
 }
 
+/* Show another bank of sources. */
 static void set_bank(int b) {
 	end_drag();
 	g_bank = b;
@@ -1989,6 +2069,7 @@ static void set_bank(int b) {
 	update_bank_buttons();
 }
 
+/* Select another output: reset all per-output state, rebuild the token table and re-read the console. */
 static void set_output(int o) {
 	end_drag();
 	g_out = o;
@@ -2032,6 +2113,7 @@ static void txt(HDC dc, COLORREF c, int x, int y, int w, int h, UINT flags, cons
 	DrawTextA(dc, s, -1, &r, flags | DT_SINGLELINE | DT_NOPREFIX);
 }
 
+/* Draw a raised button with a centred label (selects the font itself). */
 static void button(HDC dc, int x, int y, int w, int h, COLORREF fill, COLORREF txtc, const char *s) {
 	RECT r = {x, y, x + w, y + h};
 	fill_rect(dc, x, y, w, h, fill);
@@ -2047,6 +2129,7 @@ static void button_ns(HDC dc, int x, int y, int w, int h, COLORREF fill, COLORRE
 	txt(dc, txtc, x, y, w, h, DT_CENTER | DT_VCENTER, s);
 }
 
+/* Fader position 0..1 for a dB value (piecewise-linear WING scale SC_DB/SC_T). */
 static double fader_t(double db) {
 	int k;
 	if (db <= SC_DB[0])       return 0.0;
@@ -2057,6 +2140,7 @@ static double fader_t(double db) {
 	return 1.0;
 }
 
+/* Pixel row of the fader handle for position t. */
 static int fader_y(double t) {
 	return Y_FDR_BOT - (int) (t * (Y_FDR_BOT - Y_FDR_TOP) + 0.5);
 }
@@ -2126,6 +2210,7 @@ static void build_sprites(void) {
 	ReleaseDC(g_wnd, sdc);
 }
 
+/* Release the cached bitmaps. */
 static void free_sprites(void) {
 	if (g_spr) DeleteDC(g_spr);
 	if (g_sprf) DeleteDC(g_sprf);
@@ -2168,6 +2253,7 @@ static void gr_dyn(HDC dc, int x, int y, float gr, float full, int eng, int on) 
 	if (lit) fill_rect(dc, x + 64, y + 3, 8, 8, RGB(235, 40, 40));
 }
 
+/* Draw the output meter: LEDs, clip, and the DYN / gain-reduction rows (copied from sprites). */
 static void draw_meter(HDC dc, int x) {
 	static const float thr[6] = {-1.0f, -6.0f, -12.0f, -18.0f, -30.0f, -60.0f};
 	static const COLORREF lit[6] = {RGB(255, 40, 40), RGB(240, 220, 0), RGB(240, 220, 0), RGB(240, 220, 0),
@@ -2193,6 +2279,7 @@ static void draw_meter(HDC dc, int x) {
 	}
 }
 
+/* 1 when a zone of strip i intersects the dirty rectangle being painted. */
 static int zone_dirty(const RECT *dirty, int i, int zone) {
 	RECT z, x;
 	zone_rect(i, zone, &z);
@@ -2323,6 +2410,7 @@ static void draw_output(HDC dc, const RECT *dirty) {
 	SelectObject(dc, oldfont);
 }
 
+/* 1 when rectangle a intersects the rectangle x,y,w,h. */
 static int rect_hits(const RECT *a, int x, int y, int w, int h) {
 	return a->left < x + w && a->right > x && a->top < y + h && a->bottom > y;
 }
@@ -2369,6 +2457,7 @@ static const Grid G_EQ_FHIGH = {50.0, 20000.0, 832, 1}; /* high band */
 static const Grid G_EQ_TILT = {-6.0, 6.0, 48, 0};
 static const Grid G_EQ_MIX  = {0.0, EQ_MIXMAX, 125, 0};
 
+/* Frequency Grid (range and quantization) of band b: low shelf, mid bands or high shelf. */
 static const Grid *eq_fgrid(int b) {
 	return b == 0 ? &G_EQ_FLOW : b == 7 ? &G_EQ_FHIGH : &G_EQ_FMID;
 }
@@ -2378,6 +2467,7 @@ static int band_g(int b) {
 	return b == 0 ? 1 : b == 7 ? 23 : 5 + 3 * (b - 1);
 }
 
+/* Filter type of band b: L/H bands can be shelf or cut; mid bands are always bells (0). */
 static int eq_btype(int b) {
 	return b == 0 ? g_eqt[0] : b == 7 ? g_eqt[1] : 0;
 }
@@ -2387,12 +2477,14 @@ static int eq_has_gain(int b) {
 	return eq_btype(b) < 2;
 }
 
+/* Frequency (Hz) -> X pixel on the log axis 20 Hz..20 kHz. */
 static int eq_fx(double f) {
 	if (f < 20.0) f = 20.0;
 	if (f > 20000.0) f = 20000.0;
 	return EQ_PX0 + (int) (log(f / 20.0) / log(1000.0) * (EQ_PX1 - EQ_PX0) + 0.5);
 }
 
+/* X pixel -> frequency (Hz), inverse of eq_fx. */
 static double eq_xf(int x) {
 	double t = (double) (x - EQ_PX0) / (EQ_PX1 - EQ_PX0);
 	if (t < 0.0) t = 0.0;
@@ -2402,14 +2494,17 @@ static double eq_xf(int x) {
 
 #define EQ_PMID   ((EQ_PY0 + EQ_PY1) / 2)
 #define EQ_PHALF  ((EQ_PY1 - EQ_PY0) / 2 - 8)
+/* Gain (dB) -> Y pixel of the graph. */
 static int eq_gy(double g) {
 	return EQ_PMID - (int) (g / EQ_YDB * EQ_PHALF + (g >= 0 ? 0.5 : -0.5));
 }
 
+/* Y pixel -> gain (dB), inverse of eq_gy. */
 static double eq_yg(int y) {
 	return (double) (EQ_PMID - y) / EQ_PHALF * EQ_YDB;
 }
 
+/* Format a frequency ("850", "1.2k"). */
 static void fmt_freq(double f, char *b, size_t n) {
 	if (f >= 1000.0) {
 		int k = (int) (f / 1000.0), r = (int) ((f - k * 1000.0) / 10.0 + 0.5);
@@ -2429,6 +2524,7 @@ typedef struct {
 	int n, lr, hp;
 } EqBand;
 
+/* Precompute what is needed to evaluate the response of band bd (biquad or cascade of sections). */
 static void eq_prepare(EqBand *bd) {
 	/* CUT .. LR48: order (n) and whether it is a Linkwitz-Riley (squared Butterworth of half the order) */
 	static const int cut_n[13]  = {0, 0, 2, 1, 2, 2, 1, 3, 4, 4, 2, 8, 4};
@@ -2525,18 +2621,22 @@ static int eq_has_q(int b) {
 	return eq_btype(b) != 1;
 }
 
+/* Rectangle of the selection button of band b. */
 static void eq_band_rect(int b, RECT *r) {
 	SetRect(r, EQ_BX, EQ_GY + b * EQ_BPITCH, EQ_BX + EQ_BANDW, EQ_GY + b * EQ_BPITCH + EQ_BH);
 }
 
+/* Rectangle of the BAND SOLO button. */
 static void eq_bsolo_rect(RECT *r) {
 	SetRect(r, EQ_BX, EQ_GY + 8 * EQ_BPITCH + 6, EQ_BX + EQ_BANDW, EQ_GY + 8 * EQ_BPITCH + 40);
 }
 
+/* Rectangle of the type button (shelf/cut) of the L or H band. */
 static void eq_type_rect(RECT *r) {
 	SetRect(r, EQ_X, EQ_RY + 16, EQ_X + 92, EQ_RY + 46);
 }
 
+/* Rectangles of the EQ header controls (ON, model, MIX, TILT...). */
 static void eq_head_rects(RECT *on, RECT *mdl) {
 	SetRect(on, EQ_X, EQ_Y + 4, EQ_X + 70, EQ_Y + 36);
 	SetRect(mdl, EQ_X + 82, EQ_Y + 2, EQ_X + 312, EQ_Y + 38);
@@ -2564,6 +2664,7 @@ static void eq_draw_slider(HDC dc, const RECT *r, const char *label, const char 
 	fill_rect(dc, pos - 1, by - 4, 3, 12, enabled ? RGB(255, 255, 255) : RGB(140, 140, 142));
 }
 
+/* Draw the EQ header (ON, model, MIX...). */
 static void draw_eq_head(HDC dc) {
 	RECT on, mdl, r;
 	char buf[48];
@@ -2590,6 +2691,7 @@ static void draw_eq_head(HDC dc) {
 	eq_draw_slider(dc, &r, "TILT", buf, RGB(255, 255, 255), grid_frac(&G_EQ_TILT, g_eqv[EQ_NP]), 1, std);
 }
 
+/* Draw the band selection buttons. */
 static void draw_eq_bands(HDC dc) {
 	RECT r;
 	int b, std = eq_std();
@@ -2613,6 +2715,7 @@ static void draw_eq_bands(HDC dc) {
 			g_eq_solo == 1 ? RGB(0, 0, 0) : RGB(255, 255, 255), "BAND SOLO");
 }
 
+/* Draw the readout (gain, frequency, Q) and sliders of the selected band. */
 static void draw_eq_read(HDC dc) {
 	RECT r;
 	char lab[24], val[32];
@@ -2647,6 +2750,7 @@ static void draw_eq_read(HDC dc) {
 	eq_draw_slider(dc, &r, lab, val, RGB(70, 140, 255), grid_frac(eq_fgrid(b), g_eqv[gi + 1]), 0, 1);
 }
 
+/* Draw the response graph: grid, per-band curves, total curve scaled by MIX, and band handles. */
 static void draw_eq_graph(HDC dc) {
 	static const int flab[] = {20, 40, 60, 100, 200, 400, 600, 1000, 2000, 3000, 4000, 6000, 10000, 20000};
 	static POINT pts[420];
@@ -2736,6 +2840,7 @@ static void draw_eq_graph(HDC dc) {
 	SelectObject(dc, ob);
 }
 
+/* Draw the whole EQ panel (only the zones that intersect the dirty rectangle). */
 static void draw_eq(HDC dc, const RECT *dirty) {
 	RECT z, x;
 
@@ -2812,6 +2917,7 @@ static int popup_pick(const char *const *items, int n, int cur, int x, int y) {
 	return r ? r - 1000 : -1;
 }
 
+/* Select band b. */
 static void set_eq_band(int b) {
 	if (b != g_eq_band) {
 		g_eq_band = b;
@@ -2826,6 +2932,7 @@ static void eq_put(int k, float v) {
 	g_eq_dragmask |= 1u << k;
 }
 
+/* Set MIX from the UI: update the display and queue the value to be sent at the next tick. */
 static void eq_put_mix(float v) {
 	set_eq_mix(v);
 	g_eq_pend |= 1u << EQ_MIXB;
@@ -2838,12 +2945,14 @@ static void eq_set_now(int k, float v) {
 	wSetTokenFloat(eq_tok(k), v);
 }
 
+/* Toggle an on/off EQ node token and update the display. */
 static void eq_toggle(wtoken tok, int cur, void (*setter)(int)) {
 	int v = (cur == 1) ? 0 : 1;
 	wSetTokenInt(tok, v);
 	setter(v);
 }
 
+/* Change the EQ model (sent to the console, then re-read). */
 static void eq_set_model(int i) {
 	char buf[S_STRINGS];
 
@@ -2856,6 +2965,7 @@ static void eq_set_model(int i) {
 	inv_eq(EZ_GRAPH | EZ_BANDS | EZ_READ);
 }
 
+/* Change the shelf/cut type of the L or H band. */
 static void eq_set_type(int side, int ti) {
 	char buf[S_STRINGS];
 
@@ -2865,6 +2975,8 @@ static void eq_set_type(int side, int ti) {
 	set_eqt(side, ti);
 }
 
+/* Mouse drag in the EQ panel: moves a handle (frequency and gain) or a slider; quantized with the Grid helpers
+ * and sent through the coalescing mask. */
 static void eq_drag(int x, int y) {
 	int b = g_eq_band, gi = band_g(b);
 	double g, frac;
@@ -3020,10 +3132,12 @@ static Grid dy_grid(int id) {
 	return g;
 }
 
+/* Upper bound of the parameter grid id. */
 static double dy_hi(int id) {
 	return dy_grid(id).hi;
 }
 
+/* Parameter value -> slider fraction 0..1 (through the Grid, or the ratio list). */
 static double dy_val2frac(int id, double v) {
 	Grid g = dy_grid(id);
 	int k, best = 0;
@@ -3034,6 +3148,7 @@ static double dy_val2frac(int id, double v) {
 	return best / 16.0;
 }
 
+/* Slider fraction 0..1 -> quantized parameter value. */
 static double dy_frac2val(int id, double f) {
 	Grid g = dy_grid(id);
 
@@ -3041,6 +3156,7 @@ static double dy_frac2val(int id, double f) {
 	return DY_RATIOS[(int) (grid_val(&g, f) + 0.5)];
 }
 
+/* Format a parameter value with its unit for display. */
 static void dy_fmt(int id, double v, char *b, size_t n) {
 	switch (id) {
 	case DS_THR:   snprintf(b, n, "%.1f dB", v); break;
@@ -3054,6 +3170,7 @@ static void dy_fmt(int id, double v, char *b, size_t n) {
 	}
 }
 
+/* Rectangle of slider id. */
 static void dy_slider_rect(int id, RECT *r) {
 	switch (id) {
 	case DS_GAIN: SetRect(r, EQ_X + 290, EQ_Y + 2, EQ_X + 470, EQ_Y + 38); break;
@@ -3068,6 +3185,7 @@ static void dy_slider_rect(int id, RECT *r) {
 	}
 }
 
+/* Rectangles of the DYN header controls. */
 static void dy_head_rects(RECT *on, RECT *mdl, RECT *ks, RECT *kf, RECT *kso) {
 	SetRect(on, EQ_X, EQ_Y + 4, EQ_X + 70, EQ_Y + 36);
 	SetRect(mdl, EQ_X + 82, EQ_Y + 2, EQ_X + 272, EQ_Y + 38);
@@ -3098,12 +3216,14 @@ static int dy_x(double db) {
 	return DY_PX0 + (int) ((db - DY_DBMIN) / -DY_DBMIN * (DY_PX1 - DY_PX0) + 0.5);
 }
 
+/* Level (dB) -> Y pixel of the curve graph. */
 static int dy_y(double db) {
 	if (db < DY_DBMIN) db = DY_DBMIN;
 	if (db > 0.0) db = 0.0;
 	return DY_PY1 - (int) ((db - DY_DBMIN) / -DY_DBMIN * (DY_PY1 - DY_PY0) + 0.5);
 }
 
+/* Value of DYN parameter k, or def while it is not known yet. */
 static double dy_getv(int k, double def) {
 	return g_dyv_ok[k] ? g_dyv[k] : def;
 }
@@ -3163,6 +3283,7 @@ static void dy_dropbox(HDC dc, const RECT *r, const char *label, const char *val
 		fill_rect(dc, r->right - 26 + k, r->top + 14 + k, 13 - 2 * k, 1, RGB(200, 200, 205));
 }
 
+/* Draw one slider with its name, value and handle. */
 static void dy_slider(HDC dc, int id, COLORREF c, int enabled) {
 	RECT r;
 	char val[32];
@@ -3174,6 +3295,7 @@ static void dy_slider(HDC dc, int id, COLORREF c, int enabled) {
 	eq_draw_slider(dc, &r, DS_LBL[id], val, c, dy_val2frac(id, v), 0, enabled);
 }
 
+/* Draw the DYN header (ON, model, GAIN, MIX, key source, filter, solo). */
 static void draw_dy_head(HDC dc) {
 	RECT on, mdl, ks, kf, kso;
 	int og = out_gid(g_out), comp = dy_comp();
@@ -3241,6 +3363,7 @@ static void dy_draw_curve(HDC dc, double lo, double hi, double step) {
 	if (n > 1) Polyline(dc, p, n);
 }
 
+/* Draw the static curve, the threshold handle, the yellow signal range and the LED meters. */
 static void draw_dy_graph(HDC dc) {
 	int db, y, og = out_gid(g_out);
 	char b[16];
@@ -3306,6 +3429,7 @@ static void draw_dy_graph(HDC dc) {
 	SelectObject(dc, ob);
 }
 
+/* Draw the envelope area (attack, hold, release handles; green when AUTO ENV is OFF). */
 static void draw_dy_env(HDC dc) {
 	POINT p[4];
 	int xa, xp, xh, xr, yt, yb, k, manual = dy_auto_off(); /* green and filled when set by hand */
@@ -3338,6 +3462,7 @@ static void draw_dy_env(HDC dc) {
 	SelectObject(dc, ob);
 }
 
+/* Draw the DETECTOR, AUTO ENV and ENVELOPE buttons. */
 static void draw_dy_btns(HDC dc) {
 	static const char *const lab[6] = {"PEAK", "RMS", "OFF", "ON", "LIN", "LOG"};
 	RECT r;
@@ -3360,6 +3485,7 @@ static void draw_dy_btns(HDC dc) {
 	}
 }
 
+/* Draw the sliders area (threshold, ratio, knee, attack, hold, release). */
 static void draw_dy_read(HDC dc) {
 	COLORREF org = RGB(255, 190, 40), grn = RGB(60, 220, 100);
 
@@ -3373,6 +3499,7 @@ static void draw_dy_read(HDC dc) {
 	dy_slider(dc, DS_REL, grn, 1);
 }
 
+/* Draw the whole DYN panel. */
 static void draw_dyn(HDC dc, const RECT *dirty) {
 	RECT z, x;
 
@@ -3396,6 +3523,7 @@ static int dy_slider_ok(int id) {
 	return dy_comp();
 }
 
+/* Which DYN control is under the mouse; returns a DRAG_* kind and sets *idx. */
 static int dy_hit(int x, int y, int *idx) {
 	RECT r, on, mdl, ks, kf, kso;
 	POINT p;
@@ -3436,12 +3564,14 @@ static int dy_hit(int x, int y, int *idx) {
 	return DH_NONE;
 }
 
+/* Set a DYN parameter from the UI: update the display and queue it for the next tick. */
 static void dy_put(int k, double v) {
 	set_dyp(k, (float) v);
 	g_dy_pend |= 1u << k;
 	g_dy_dragmask |= 1u << k;
 }
 
+/* Mouse drag in the DYN panel: handles of the curve/envelope and sliders. */
 static void dy_drag(int x, int y) {
 	RECT r;
 	int xa, xp, xh, xr, yt, yb;
@@ -3465,18 +3595,21 @@ static void dy_drag(int x, int y) {
 	}
 }
 
+/* Toggle the side-chain filter solo. */
 static void dy_toggle_solo(void) {
 	int v = (g_dsc_solo == 1) ? 0 : 1;
 	wSetTokenInt(SRC[out_gid(g_out)].dsc_solo, v);
 	set_dsc_solo(v);
 }
 
+/* Write a string token (copied to a buffer of the size wapi expects). */
 static void dy_send_str(wtoken t, const char *str) {
 	char b[S_STRINGS];
 	snprintf(b, sizeof b, "%s", str);
 	wSetTokenString(t, b);
 }
 
+/* Click in the DYN panel: buttons and menus act at once, handles and sliders start a drag. */
 static void dyn_click(int x, int y) {
 	int what, idx, k;
 	RECT on, mdl, ks, kf, kso;
@@ -3567,6 +3700,7 @@ static void dyn_dblclick(int x, int y) {
 static const char *const VIEW_LBL[3] = {"VIEW: MIXER", "VIEW: OUTPUT EQ", "VIEW: OUTPUT DYN"};
 static const char *const VIEW_MENU[3] = {"MIXER", "OUTPUT EQ", "OUTPUT DYN"};
 
+/* WM_PAINT: draw into the back buffer for the dirty rectangle only, then copy it to the screen. */
 static void paint(HWND hwnd) {
 	PAINTSTRUCT ps;
 	HDC dc;
@@ -3627,10 +3761,12 @@ static HWND make(const char *cls, const char *txtc, DWORD style, int x, int y, i
 	return c;
 }
 
+/* Create a font. */
 static HFONT mkfont(int px, int weight) {
 	return CreateFontA(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
 }
 
+/* Main window procedure: creation of the controls, painting, mouse, commands, timer and meter messages. */
 static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	int k;
 
@@ -3672,6 +3808,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 			SendMessageA(g_outcb, CB_ADDSTRING, 0, (LPARAM) lbl);
 		}
 		SendMessage(g_outcb, CB_SETCURSEL, (WPARAM) g_out, 0);
+		if (g_lock) EnableWindow(g_outcb, FALSE); /* -l 1: the output cannot be changed: list grayed and inactive */
 		g_viewbtn = make("BUTTON", "", BS_OWNERDRAW, X_MARGIN + 450, 12, 160, 28, hwnd, ID_VIEW);
 		for (k = 0; k < NBANK; k++)
 			g_bankbtn[k] = make("BUTTON", BANKS[k].label, BS_OWNERDRAW, X_MARGIN, bank_y(k), BANK_W,
@@ -3842,6 +3979,7 @@ static void norm_name(const char *in, char *out, size_t n) {
 	out[k] = '\0';
 }
 
+/* Bank index from a name given on the command line. */
 static int find_bank(const char *arg) {
 	char a[32], b[32];
 	int k;
@@ -3938,6 +4076,8 @@ bad:
 	return 0;
 }
 
+/* Program entry: parse options, create window and controls, then run the loop:
+ * wait up to 20 ms for messages or events (MsgWaitForMultipleObjectsEx), dispatch, pump_events(). */
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
 	WNDCLASSA wc = {0};
 	DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
