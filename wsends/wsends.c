@@ -943,7 +943,7 @@ static void read_eq(void) {
 	g_eq_loaded = 1;
 	if (wGetTokenIntTimed(SRC[og].eq_on, &v, RESYNC_WAIT_US) == WSUCCESS) set_eq_on(v ? 1 : 0);
 	if (wGetTokenIntTimed(SRC[og].eq_solo, &v, RESYNC_WAIT_US) == WSUCCESS) set_eq_solo(v ? 1 : 0);
-	if (!(g_drag == DRAG_EQS && g_eq_dragmask & 1u)
+	if (!(g_drag == DRAG_EQS && (g_eq_dragmask & 1u))
 			&& wGetTokenFloatTimed(SRC[og].eq_mix, &f, RESYNC_WAIT_US) == WSUCCESS) set_eq_mix(f);
 	buf[0] = '\0';
 	if (wGetTokenStringTimed(SRC[og].eq_mdl, buf, RESYNC_WAIT_US) == WSUCCESS) set_eq_mdl(eq_model_from_str(buf));
