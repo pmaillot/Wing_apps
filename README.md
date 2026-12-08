@@ -59,4 +59,14 @@ with a dark mode.
   </tbody>
 </table>
 
+<br />
+
+## wtap v 1.3 - (c) 2019-26 - Patrick-Gilles Maillot
+
+A wapi-based Windows program to manage Tap Tempo for any delay capable WING effect, either from tapping tempo on the GUI button, ctrl-t from the keyboard (app must have Windows' focus), or getting the tap tempo from MIDI beat or audio signals on a chosen WING Channel 
+
+<br />
+<img width=40%" src="https://github.com/user-attachments/assets/8afbd3cb-f4f8-4c01-a870-ecb586490736" />
+
+
 --------------------------------------------------------------------------------------
