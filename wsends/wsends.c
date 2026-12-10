@@ -4544,7 +4544,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
 	wc.lpszClassName = "wsendsWnd";
 	RegisterClassA(&wc);
 
-	//FreeConsole();
+	FreeConsole();
 
 	hwnd = CreateWindowExA(0, wc.lpszClassName, WSENDS_TITLE, style, CW_USEDEFAULT, CW_USEDEFAULT,
 			rc.right - rc.left, rc.bottom - rc.top, NULL, NULL, inst, NULL);
