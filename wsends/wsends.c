@@ -27,7 +27,7 @@
  *   output MTX n  : BUS, MAIN
  *   output MAIN n : CH, AUX, BUS
  *
- * OUTPUT EQ view (button in the top bar, or -v output): the sources give way to the EQ of the
+ * OUTPUT view (button in the top bar, or -v output): the sources give way to the EQ of the
  * output, 8 bands of the STD EQ model (L, 1..6, H): graph with draggable band handles, band
  * selection, gain / Q / frequency readouts and sliders, shelf / cut type for the L and H bands,
  * TILT, MIX (0..125), EQ ON and BAND SOLO. Other EQ models: ON, model, MIX and solos only.
@@ -55,6 +55,8 @@
  *          BAND SOLO uses $SOLO (EQ SOLO button and $SOLOBD removed), new slider layout
  * v 0.3.0: OUTPUT DYN view (COMP / EXP); the view button opens a menu
  *          -l 1 also grays out and disables the output list
+ *          BDX 160 Compressor/Limiter model (B160): faceplate with 3 knobs, BELOW/ABOVE LEDs, POWER and a gain-reduction VU meter;
+ *          the DYN model is read again each time the DYN view is opened and after a model change
  *
  * Code map (top to bottom): configuration and token families (Src, SFIELDS) - token table and
  * event dispatch - layout and zones - state setters (set_*) - EQ state / read / flush - DYN state /
@@ -131,7 +133,11 @@ static Src SRC[NSRC];
                        DYT_##P(N, DYNSC_$SOLO)}
 
 /* Tokens of one family sit at a constant distance in wapi.h's enum: describe the
- * first two strips, the rest follows. */
+ * first two strips, the rest follows.
+ * Example: if CH_1_MUTE is token 1000 and CH_2_MUTE is 1040, the stride is 40 and CH_n_MUTE = 1000 + (n-1)*40.
+ * a and b hold, field by field, the tokens of strip 1 and strip 2 (built by SFIELDS); the loop computes
+ * first + k * (second - first) for each field of Src (all fields are wtoken, so Src is walked as an array).
+ * Fields that do not exist for a family (e.g. EQ of a channel) are 0 in both, so they stay 0. */
 static void add_family(int first, int count, Src a, Src b) {
 	wtoken *pa = (wtoken*) &a, *pb = (wtoken*) &b;
 	int k, f;
@@ -165,6 +171,8 @@ typedef struct {
 	wtoken plink, pan;    /* pan: channel and aux sends to a bus only            */
 } SendTok;
 
+/* Token of (source s, destination d): a = (src 0, dst 0), b = (src 1, dst 0), c = (src 0, dst 1); the token moves
+ * by (b - a) per source and by (c - a) per destination. */
 #define TK(a, b, c, s, d) ((wtoken) ((int) (a) + (s) * ((int) (b) - (int) (a)) + (d) * ((int) (c) - (int) (a))))
 #define SENDTK(P, F, s, d) TK(P##_1_SEND_1_##F,   P##_2_SEND_1_##F,   P##_1_SEND_2_##F,   s, d)
 #define MXTK(P, F, s, d)   TK(P##_1_SEND_MX1_##F, P##_2_SEND_MX1_##F, P##_1_SEND_MX2_##F, s, d)
@@ -279,7 +287,7 @@ static void write_enum(wtoken tok, wtype ty, int state, const char *const *strs,
 enum {F_SON, F_SLVL, F_SPRE, F_SMODE, F_SPAN, F_SPLINK, F_CPAN, /* send fields (id = source); F_CPAN: the source's own pan */
 	F_NAME, F_COL, F_LED, F_CCOL,                           /* scribble (source or output) */
 	F_MUTE, F_FDR, F_DYN,                                   /* output strip                */
-	F_EQON, F_EQMDL, F_EQMIX, F_EQSOLO, F_EQP,              /* output EQ (F_EQP: id = parameter number) */
+	F_EQON, F_EQMDL, F_EQMIX, F_EQSOLO, F_EQP,  /* output EQ (F_EQP: id = parameter number) */
 	F_DYMDL, F_DYMIX, F_DYGAIN, F_DYP, F_DSC};              /* output dynamics (F_DYP: id = DYN_n, F_DSC: id = key item) */
 typedef struct {
 	int tok;
@@ -388,7 +396,7 @@ static const Bank BANKS[] = {
 #define EQ_BANDW     100
 #define EQ_BH        34
 #define EQ_BPITCH    38
-#define EQ_RH        56             /* readouts row (type, gain, Q, freq) */
+#define EQ_RH        56                       /* readouts row (type, gain, Q, freq) */
 #define EQ_RY        (STRIP_BOT - 2 - EQ_RH)
 #define EQ_GX        EQ_X
 #define EQ_GY        (EQ_Y + EQ_HEAD_H + 6)
@@ -513,7 +521,7 @@ static float g_lvl[2];
 static float g_dyn_gr;
 static int g_dyn_eng;
 static float g_dyn_key = NO_LEVEL;   /* level seen by the dynamics (key), dB */
-/* The key word of the meter record is not in dB / 256 like the levels: measured on a console with a 1 kHz sine,
+/* Key level calibration. The key word of the meter record is not in dB / 256 like the levels: measured on a console with a 1 kHz sine,
  * the word / 256 reads -96.2, -56.2, -28.2, -16.4 for sources at -40, -20, -6, 0 dB, where the console's own
  * DYN meter shows -48, -27, -15, -8 dB: the level in dB is half of what the word / 256 gives. */
 #define DY_KEY_CAL(m) ((m) * 0.5f)
@@ -529,7 +537,7 @@ static int g_meter_port_ok;
 static int g_meter_id;
 
 /* mouse interaction state */
-enum {DRAG_NONE, DRAG_FDR, DRAG_KNOB, DRAG_EQH, DRAG_EQS, DRAG_DYS, DRAG_DYT, DRAG_DYE};
+enum {DRAG_NONE, DRAG_FDR, DRAG_KNOB, DRAG_EQH, DRAG_EQS, DRAG_DYS, DRAG_DYT, DRAG_DYE, DRAG_B160};
 static int g_drag = DRAG_NONE;
 static int g_drag_idx = -1;      /* strip being dragged (IDX_OUT for the output fader) */
 static int g_drag_dy, g_drag_y0;
@@ -943,7 +951,7 @@ static void read_eq(void) {
 	g_eq_loaded = 1;
 	if (wGetTokenIntTimed(SRC[og].eq_on, &v, RESYNC_WAIT_US) == WSUCCESS) set_eq_on(v ? 1 : 0);
 	if (wGetTokenIntTimed(SRC[og].eq_solo, &v, RESYNC_WAIT_US) == WSUCCESS) set_eq_solo(v ? 1 : 0);
-	if (!(g_drag == DRAG_EQS && (g_eq_dragmask & 1u))
+	if (!(g_drag == DRAG_EQS && g_eq_dragmask & 1u)
 			&& wGetTokenFloatTimed(SRC[og].eq_mix, &f, RESYNC_WAIT_US) == WSUCCESS) set_eq_mix(f);
 	buf[0] = '\0';
 	if (wGetTokenStringTimed(SRC[og].eq_mdl, buf, RESYNC_WAIT_US) == WSUCCESS) set_eq_mdl(eq_model_from_str(buf));
@@ -985,6 +993,7 @@ static void flush_eq(void) {
  * Q, source and solo. */
 #define DY_COMP   13                       /* index of COMP, EXP in DY_MODELS */
 #define DY_EXP    14
+#define DY_B160   15                       /* index of B160 (BDX 160 Compressor/Limiter) in DY_MODELS */
 #define DY_MIXK   10                       /* indexes of the other values in g_dyv; 1..9 = DYN_1..9 */
 #define DY_GAINK  11
 #define DY_SCFK   12
@@ -1013,9 +1022,87 @@ static int g_dyv_ok[DY_NK + 1];
 static int g_dy_det = -1, g_dy_env = -1;   /* 0 PEAK / LIN, 1 RMS / LOG */
 static int g_dsc_type = -1, g_dsc_src = -1, g_dsc_solo = -1;
 static int g_dy_loaded, g_dy_reread;
+static DWORD g_dy_reread_t;                /* tick before which g_dy_reread waits (the console is busy loading a model) */
+#define DY_SETTLE_MS 20                    /* 0 crashes (reading while the console loads the model), 20 is enough */
+static int g_dy_retry;                     /* failed reads of the model in a row (read_dyn tries again, up to 10 times) */
 static unsigned g_dy_pend, g_dy_dragmask;  /* values to send / being dragged, bit k = g_dyv[k] */
 
 enum {DZ_HEAD = 1, DZ_GRAPH = 2, DZ_ENV = 4, DZ_BTN = 8, DZ_READ = 16};
+
+/* ---- BDX 160 Compressor/Limiter (model "B160"): hooks of the generic DYN code ----------------------------
+ * Everything specific to this model (faceplate, knobs, VU meter, mouse) is in the "BDX 160" block further down,
+ * between dy_send_str() and dyn_click(). The generic DYN code only calls the few hooks declared here, each
+ * time behind a dy_b160() test, so that COMP / EXP are not affected by it.
+ * Parameters (WING remote protocols, "BDX 160 Compressor/Limiter"): MIX, GAIN (-6..12 dB), THR (in volts,
+ * logarithmic 0.01 .. 5, 65 values) and RATIO (1.1 .. 50, 16 values). They use the tokens DYN_MIX, DYN_GAIN,
+ * DYN_1 (threshold) and DYN_2 (ratio): g_dyv[DY_MIXK], g_dyv[DY_GAINK], g_dyv[1] and g_dyv[2].
+ * The VU needle and the BELOW / ABOVE LEDs only show what the console reports (gain reduction), never what is sent. */
+static float g_b160_vu = -20.0f;           /* smoothed VU needle, dB (-20 .. +10 scale) */
+static int g_b160_ab = -1;                 /* ABOVE / BELOW LEDs: 1 above threshold, 0 below, -1 unknown */
+
+static inline int dy_b160(void) {
+	return g_dy_mdl == DY_B160;
+}
+
+/* the whole faceplate (the body of the panel, under the header) */
+static void b160_face_rect(RECT *r) {
+	SetRect(r, EQ_X, EQ_Y + 90, EQ_X + EQ_W, STRIP_BOT - 2);
+}
+
+/* VU meter window and the BELOW / ABOVE LEDs: the parts redrawn at every meter update */
+static void b160_vu_rect(RECT *r) {
+	RECT f;
+	b160_face_rect(&f);
+	SetRect(r, f.right - 260, f.top + 20, f.right - 20, f.top + 210);
+}
+
+static void b160_led_rect(RECT *r) {
+	RECT f;
+	b160_face_rect(&f);
+	SetRect(r, f.left + 70, f.top + 38, f.left + 260, f.top + 66);
+}
+
+/* BELOW / ABOVE LEDs: the signal is above the threshold exactly when the console reduces the gain, so the
+ * LEDs follow the gain reduction it reports (no calibration needed). 1 above, 0 below, -1 while DYN is off. */
+static int b160_above(void) {
+	if (g_dyn_on[out_gid(g_out)] != 1) return -1;
+	return g_dyn_gr > 0.05f ? 1 : 0;
+}
+
+/* Called for every meter frame: smooth the VU needle (it shows the gain reduction, as the console does:
+ * 0 dB when nothing is compressed, -20 dB for 20 dB of reduction) and raise g_dy_dirty when what is shown has visibly changed. */
+static void b160_meter_update(void) {
+	float tgt;
+	int ab, old = (int) (g_b160_vu * 2.0f);
+
+	if (!dy_b160() || g_view != VIEW_DYN) return;
+	tgt = -g_dyn_gr; /* the meter of the console shows the gain reduction: 0 dB when nothing is compressed */
+	if (tgt < -22.0f) tgt = -22.0f;
+	if (tgt > 12.0f) tgt = 12.0f;
+	g_b160_vu += (tgt - g_b160_vu) * 0.35f;
+	if ((int) (g_b160_vu * 2.0f) != old) g_dy_dirty = 1;
+	ab = b160_above();
+	if (ab != g_b160_ab) {
+		g_b160_ab = ab;
+		g_dy_dirty = 1;
+	}
+}
+
+/* Repaint only the VU meter and the LEDs (meter updates). */
+static void b160_inv_meter(void) {
+	RECT r;
+	if (g_view != VIEW_DYN || !g_wnd) return;
+	b160_vu_rect(&r);
+	InvalidateRect(g_wnd, &r, FALSE);
+	b160_led_rect(&r);
+	InvalidateRect(g_wnd, &r, FALSE);
+}
+
+static void b160_read(void);
+static void b160_draw(HDC dc);
+static int  b160_click(int x, int y);
+static int  b160_dblclick(int x, int y);
+static void b160_drag(int y);
 
 /* geometry */
 #define DY_HEAD_H  84
@@ -1046,6 +1133,17 @@ static void inv_dyn(int zones) {
 	RECT r;
 	int z;
 	if (g_view != VIEW_DYN || !g_wnd) return;
+	if (dy_b160()) { /* header + one faceplate instead of the graph / envelope / readout zones */
+		if (zones & DZ_HEAD) {
+			dy_zone_rect(DZ_HEAD, &r);
+			InvalidateRect(g_wnd, &r, FALSE);
+		}
+		if (zones & ~DZ_HEAD) {
+			b160_face_rect(&r);
+			InvalidateRect(g_wnd, &r, FALSE);
+		}
+		return;
+	}
 	for (z = 1; z <= DZ_READ; z <<= 1)
 		if (zones & z) {
 			dy_zone_rect(z, &r);
@@ -1053,7 +1151,8 @@ static void inv_dyn(int zones) {
 		}
 }
 
-/* 1 when the dynamics model is COMP or EXP (the only ones this panel edits). */
+/* 1 when the dynamics model is COMP or EXP (the models with the curve / envelope panel; the BDX 160 has its
+ * own faceplate, see dy_b160). */
 static int dy_comp(void) {
 	return g_dy_mdl == DY_COMP || g_dy_mdl == DY_EXP;
 }
@@ -1157,6 +1256,22 @@ static void dy_set_num(wtoken t, float f) {
 }
 
 /* Read the dynamics of the current output (and its key). */
+/* Read the dynamics model of the output, trying up to 3 times (the first answer after a change of view can be
+ * late). Returns 1 when the console answered. */
+static int read_dy_model(void) {
+	char buf[S_STRINGS];
+	int tr;
+
+	for (tr = 0; tr < 3; tr++) {
+		buf[0] = '\0';
+		if (wGetTokenStringTimed(SRC[out_gid(g_out)].dyn_mdl, buf, RESYNC_WAIT_US) == WSUCCESS) {
+			set_dy_mdl(dy_model_from_str(buf));
+			return 1;
+		}
+	}
+	return 0;
+}
+
 static void read_dyn(void) {
 	int k, v;
 	float f;
@@ -1164,8 +1279,12 @@ static void read_dyn(void) {
 	const Src *o = &SRC[out_gid(g_out)];
 
 	g_dy_loaded = 1;
-	buf[0] = '\0';
-	if (wGetTokenStringTimed(o->dyn_mdl, buf, RESYNC_WAIT_US) == WSUCCESS) set_dy_mdl(dy_model_from_str(buf));
+	if (read_dy_model()) {
+		g_dy_retry = 0;
+	} else if (g_dy_retry++ < 10) { /* model unknown: try again shortly rather than showing "--" for good */
+		g_dy_reread = 1;
+		g_dy_reread_t = GetTickCount() + 100;
+	}
 	buf[0] = '\0';
 	if (wGetTokenStringTimed(o->dsc_type, buf, RESYNC_WAIT_US) == WSUCCESS) {
 		v = dsc_type_from_str(buf);
@@ -1181,6 +1300,10 @@ static void read_dyn(void) {
 		set_dyp(DY_SCFK, f);
 	if (!(g_dy_dragmask & (1u << DY_SCQK)) && wGetTokenFloatTimed(o->dsc_q, &f, RESYNC_WAIT_US) == WSUCCESS)
 		set_dyp(DY_SCQK, f);
+	if (dy_b160()) {
+		b160_read();
+		return;
+	}
 	if (!dy_comp()) return;
 	if (!(g_dy_dragmask & (1u << DY_MIXK)) && wGetTokenFloatTimed(o->dyn_mix, &f, RESYNC_WAIT_US) == WSUCCESS)
 		set_dyp(DY_MIXK, f);
@@ -1425,7 +1548,7 @@ static void read_view(void) {
 	if (g_view == VIEW_EQ) {
 		if (!g_eq_loaded) read_eq();
 	} else if (g_view == VIEW_DYN) {
-		if (!g_dy_loaded) read_dyn();
+		read_dyn(); /* always: the console may have changed model while another view was shown */
 	} else {
 		read_visible();
 	}
@@ -1520,6 +1643,7 @@ static void parse_meters(const unsigned char *buf, int len) {
 	g_dyn_eng = de;
 	kv = (float) be16(d + 14) / 256.0f; /* the level the dynamics works on */
 	g_dyn_key = kv;
+	b160_meter_update();
 	if (kv > NO_LEVEL + 1.0f) { /* collect the range of the key level, published every 150 ms */
 		if (DY_KEY_CAL(kv) < g_kw_min) g_kw_min = DY_KEY_CAL(kv);
 		if (DY_KEY_CAL(kv) > g_kw_max) g_kw_max = DY_KEY_CAL(kv);
@@ -1543,7 +1667,8 @@ static void flush_meter_paint(void) {
 	if ((!g_meter_dirty && !g_dy_dirty) || now - g_meter_paint_t < METER_PAINT_MS) return;
 	if (g_dy_dirty) {
 		g_dy_dirty = 0;
-		inv_dyn(2 /* DZ_GRAPH */);
+		if (dy_b160()) b160_inv_meter();
+		else           inv_dyn(DZ_GRAPH);
 	}
 	if (!g_meter_dirty) {
 		g_meter_paint_t = now;
@@ -1679,14 +1804,17 @@ static void handle_event(const wTV *e) {
 			if (v != g_dy_mdl) {
 				dy_clear_params();
 				set_dy_mdl(v);
-				g_dy_reread = 1;
 			}
+			/* always read again, once the console has loaded the model: the values read earlier (or events received
+			 * before this one) may be those of the previous model */
+			g_dy_reread = 1;
+			g_dy_reread_t = GetTickCount() + DY_SETTLE_MS;
 		}
 		break;
 	case F_DYMIX:  if (!(g_dy_dragmask & (1u << DY_MIXK)))  set_dyp(DY_MIXK, ev_float(e)); break;
 	case F_DYGAIN: if (!(g_dy_dragmask & (1u << DY_GAINK))) set_dyp(DY_GAINK, ev_float(e)); break;
 	case F_DYP:
-		if (!dy_comp()) break;
+		if (!dy_comp() && !(dy_b160() && s <= 2)) break; /* BDX 160: threshold and ratio only */
 		if (s == 4 || s == 8) {
 			if (e->type == S32 && e->d.sdata) {
 				v = str_ieq(e->d.sdata, s == 4 ? "RMS" : "LOG") ? 1 : 0;
@@ -1740,7 +1868,7 @@ static void pump_events(void) {
 		else                   g_eq_loaded = 0;
 	}
 	flush_dyn();
-	if (g_dy_reread) {
+	if (g_dy_reread && (int) (GetTickCount() - g_dy_reread_t) >= 0) {
 		g_dy_reread = 0;
 		if (g_view == VIEW_DYN) read_dyn();
 		else                    g_dy_loaded = 0;
@@ -3306,10 +3434,8 @@ static void draw_dy_head(HDC dc) {
 	button(dc, on.left, on.top, on.right - on.left, on.bottom - on.top, g_dyn_on[og] == 1 ? C_SOLO : C_DARK,
 			g_dyn_on[og] == 1 ? RGB(0, 0, 0) : RGB(255, 255, 255), "ON");
 	dy_dropbox(dc, &mdl, "DYN MODEL", g_dy_mdl >= 0 ? DY_MODELS[g_dy_mdl] : "--", 1);
-	if (comp) {
-		dy_slider(dc, DS_GAIN, RGB(255, 255, 255), 1);
-		dy_slider(dc, DS_MIX, RGB(255, 255, 255), 1);
-	}
+	if (comp) dy_slider(dc, DS_GAIN, RGB(255, 255, 255), 1);
+	if (comp || dy_b160()) dy_slider(dc, DS_MIX, RGB(255, 255, 255), 1); /* BDX 160: GAIN is a knob of its faceplate */
 	dy_dropbox(dc, &ks, "KEY SOURCE", g_dsc_src >= 0 ? DSC_SRCS[g_dsc_src] : "--", 1);
 	s = g_dsc_type >= 0 ? DSC_TYPES[g_dsc_type] : "--";
 	dy_dropbox(dc, &kf, "KEY FILTER", s, 1);
@@ -3395,7 +3521,7 @@ static void draw_dy_graph(HDC dc) {
 		char msg[96];
 		SetRect(&r, DY_PX0, DY_PY0, DY_PX1, DY_PY1);
 		SetTextColor(dc, RGB(200, 200, 205));
-		snprintf(msg, sizeof msg, "Model %s: only the COMP and EXP are shown here", g_dy_mdl >= 0 ? DY_MODELS[g_dy_mdl] : "--");
+		snprintf(msg, sizeof msg, "Model %s: only COMP, EXP and B160 are shown here", g_dy_mdl >= 0 ? DY_MODELS[g_dy_mdl] : "--");
 		DrawTextA(dc, msg, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 		return;
 	}
@@ -3507,6 +3633,11 @@ static void draw_dyn(HDC dc, const RECT *dirty) {
 	SetBkMode(dc, TRANSPARENT);
 	dy_zone_rect(DZ_HEAD, &z);
 	if (IntersectRect(&x, dirty, &z)) draw_dy_head(dc);
+	if (dy_b160()) { /* faceplate of the BDX 160 instead of curve + envelope */
+		b160_face_rect(&z);
+		if (IntersectRect(&x, dirty, &z)) b160_draw(dc);
+		return;
+	}
 	dy_zone_rect(DZ_GRAPH, &z);
 	if (IntersectRect(&x, dirty, &z)) draw_dy_graph(dc);
 	dy_zone_rect(DZ_ENV, &z);
@@ -3520,6 +3651,7 @@ static void draw_dyn(HDC dc, const RECT *dirty) {
 /* ---- mouse ----------------------------------------------------------------- */
 static int dy_slider_ok(int id) {
 	if (id == DS_KF || id == DS_KQ) return g_dsc_type > 0;
+	if (dy_b160()) return id == DS_MIX; /* the other values are knobs of the faceplate */
 	return dy_comp();
 }
 
@@ -3577,6 +3709,10 @@ static void dy_drag(int x, int y) {
 	int xa, xp, xh, xr, yt, yb;
 	Grid gh = dy_grid(DS_HLD);
 
+	if (g_drag == DRAG_B160) {
+		b160_drag(y);
+		return;
+	}
 	if (g_drag == DRAG_DYT) {
 		double v = DY_DBMIN + (double) (DY_PY1 - y) * -DY_DBMIN / (DY_PY1 - DY_PY0);
 		dy_put(1, grid_snap(&DY_SL[DS_THR].g, v));
@@ -3609,6 +3745,304 @@ static void dy_send_str(wtoken t, const char *str) {
 	wSetTokenString(t, b);
 }
 
+/* ---- BDX 160 Compressor/Limiter -------------------------------------------
+ * Faceplate of the DBX 160 emulation (model "B160"): three knobs (THRESHOLD, COMPRESSION, OUTPUT GAIN), the
+ * BELOW / ABOVE threshold LEDs, a POWER lamp (the DYN on/off) and a VU meter. The header of the panel (ON,
+ * model, MIX, key source / filter / solo) is the generic one.
+ * The knobs are turned with the mouse like the pan knob of the mixer: drag up = clockwise. A knob works on the
+ * same Grid / value tables as the console, so only values of the console are sent. Double-click on OUTPUT GAIN
+ * resets it to 0 dB. */
+static const Grid G_B160_THR  = {0.01, 5.0, 64, 1};   /* volts: 65 values, logarithmic */
+static const Grid G_B160_GAIN = {-6.0, 12.0, 36, 0};  /* dB: 37 values */
+enum {BK_THR, BK_RATIO, BK_GAIN, BK_N};
+#define B160_KR     50                     /* knob radius */
+#define B160_SWEEP  135.0                  /* the pointer moves from -135 to +135 degrees around 12 o'clock */
+#define B160_NRAT   16                     /* ratios 1.1 .. 50: the first 16 of DY_RATIOS (100 is not on the BDX 160) */
+#define B160_PI     3.14159265358979
+
+/* index in g_dyv of the parameter of knob k */
+static int b160_param(int k) {
+	return k == BK_THR ? 1 : k == BK_RATIO ? 2 : DY_GAINK;
+}
+
+/* centre of knob k */
+static void b160_knob_c(int k, int *cx, int *cy) {
+	RECT f;
+	b160_face_rect(&f);
+	*cx = f.left + 110 + k * 170;
+	*cy = f.top + 170;
+}
+
+/* Pointer position 0..1 -> angle in radians (0 = straight up, clockwise positive). */
+static double b160_ang(double frac) {
+	return (-B160_SWEEP + 2.0 * B160_SWEEP * frac) * B160_PI / 180.0;
+}
+
+/* Position 0..1 of a ratio in the list of the BDX 160. */
+static double b160_rat_frac(double v) {
+	int k, best = 0;
+	for (k = 1; k < B160_NRAT; k++)
+		if (fabs(DY_RATIOS[k] - v) < fabs(DY_RATIOS[best] - v)) best = k;
+	return (double) best / (B160_NRAT - 1);
+}
+
+/* Value -> pointer position of knob k (0 while the value is not known). */
+static double b160_frac(int k) {
+	int p = b160_param(k);
+	if (!g_dyv_ok[p]) return 0.0;
+	if (k == BK_THR)   return grid_frac(&G_B160_THR, g_dyv[p]);
+	if (k == BK_GAIN)  return grid_frac(&G_B160_GAIN, g_dyv[p]);
+	return b160_rat_frac(g_dyv[p]);
+}
+
+/* Pointer position -> value of the console's grid. */
+static double b160_val(int k, double f) {
+	if (f < 0.0) f = 0.0;
+	if (f > 1.0) f = 1.0;
+	if (k == BK_THR)  return grid_val(&G_B160_THR, f);
+	if (k == BK_GAIN) return grid_val(&G_B160_GAIN, f);
+	return DY_RATIOS[(int) (f * (B160_NRAT - 1) + 0.5)];
+}
+
+/* Text of the value under knob k. */
+static void b160_fmt(int k, char *b, size_t n) {
+	int p = b160_param(k);
+	if (!g_dyv_ok[p]) snprintf(b, n, "--");
+	else if (k == BK_THR)  snprintf(b, n, "%.3g V", g_dyv[p]);
+	else if (k == BK_GAIN) snprintf(b, n, "%+.1f dB", g_dyv[p]);
+	else                   snprintf(b, n, "1:%g", g_dyv[p]);
+}
+
+/* Read what the BDX 160 has: mix, gain, threshold and ratio (the other tokens of the slot are unused). */
+static void b160_read(void) {
+	const Src *o = &SRC[out_gid(g_out)];
+	float f;
+	int k;
+
+	if (!(g_dy_dragmask & (1u << DY_MIXK)) && wGetTokenFloatTimed(o->dyn_mix, &f, RESYNC_WAIT_US) == WSUCCESS)
+		set_dyp(DY_MIXK, f);
+	if (!(g_dy_dragmask & (1u << DY_GAINK)) && wGetTokenFloatTimed(o->dyn_gain, &f, RESYNC_WAIT_US) == WSUCCESS)
+		set_dyp(DY_GAINK, f);
+	for (k = 1; k <= 2; k++)
+		if (!(g_dy_dragmask & (1u << k)) && wGetTokenFloatTimed(dy_tok(k), &f, RESYNC_WAIT_US) == WSUCCESS)
+			set_dyp(k, f);
+}
+
+/* ---- drawing ---- */
+static void b160_disc(HDC dc, int cx, int cy, int r, COLORREF fill, COLORREF edge) {
+	HBRUSH b = CreateSolidBrush(fill);
+	HPEN pn = CreatePen(PS_SOLID, 1, edge);
+	HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, pn);
+	Ellipse(dc, cx - r, cy - r, cx + r + 1, cy + r + 1);
+	SelectObject(dc, ob);
+	SelectObject(dc, op);
+	DeleteObject(b);
+	DeleteObject(pn);
+}
+
+static void b160_line(HDC dc, int w, COLORREF c, int x0, int y0, int x1, int y1) {
+	HPEN pn = CreatePen(PS_SOLID, w, c);
+	HGDIOBJ op = SelectObject(dc, pn);
+	MoveToEx(dc, x0, y0, NULL);
+	LineTo(dc, x1, y1);
+	SelectObject(dc, op);
+	DeleteObject(pn);
+}
+
+/* One knob: serrated ring, brushed cap, pointer; ticks and labels around it at the given positions (0..1). */
+static void b160_draw_knob(HDC dc, int k, int cx, int cy, const double *pos, const char *const *lab, int n) {
+	char buf[32];
+	double a;
+	int i;
+
+	for (i = 0; i < n; i++) { /* ticks (long ones carry a label) and labels, outside the knob */
+		a = b160_ang(pos[i]);
+		b160_line(dc, 2, RGB(215, 215, 210), cx + (int) ((B160_KR + 8) * sin(a)), cy - (int) ((B160_KR + 8) * cos(a)),
+				cx + (int) ((B160_KR + (lab[i] ? 17 : 13)) * sin(a)), cy - (int) ((B160_KR + (lab[i] ? 17 : 13)) * cos(a)));
+		if (lab[i])
+			text(dc, g_tiny, RGB(225, 225, 220), cx + (int) ((B160_KR + 32) * sin(a)) - 22, cy - (int) ((B160_KR + 32) * cos(a)) - 7,
+					44, 14, DT_CENTER | DT_VCENTER, lab[i]);
+	}
+	b160_disc(dc, cx, cy, B160_KR + 4, RGB(16, 16, 16), RGB(60, 60, 60));
+	for (i = 0; i < 40; i++) { /* serrated rim */
+		a = i * 2.0 * B160_PI / 40.0;
+		b160_line(dc, 1, RGB(90, 90, 92), cx + (int) ((B160_KR - 3) * sin(a)), cy - (int) ((B160_KR - 3) * cos(a)),
+				cx + (int) ((B160_KR + 2) * sin(a)), cy - (int) ((B160_KR + 2) * cos(a)));
+	}
+	b160_disc(dc, cx, cy, B160_KR - 5, RGB(170, 170, 175), RGB(40, 40, 40));
+	b160_disc(dc, cx, cy, B160_KR - 12, RGB(214, 214, 218), RGB(120, 120, 125));
+	b160_disc(dc, cx - 6, cy - 6, B160_KR - 30, RGB(240, 240, 244), RGB(200, 200, 205)); /* highlight */
+	a = b160_ang(b160_frac(k));
+	b160_line(dc, 4, RGB(12, 12, 12), cx + (int) (8 * sin(a)), cy - (int) (8 * cos(a)),
+			cx + (int) ((B160_KR - 8) * sin(a)), cy - (int) ((B160_KR - 8) * cos(a)));
+	b160_fmt(k, buf, sizeof buf);
+	text(dc, g_smallbold, RGB(255, 255, 255), cx - 45, cy + B160_KR + 40, 90, 18, DT_CENTER | DT_VCENTER, buf);
+}
+
+/* POWER button (it is the DYN ON switch) */
+static void b160_power_rect(RECT *r) {
+	RECT f;
+	b160_face_rect(&f);
+	SetRect(r, f.left + 60, f.top + 336, f.left + 120, f.top + 362);
+}
+
+static void b160_draw_led(HDC dc, int cx, int cy, int on, COLORREF c) {
+	b160_disc(dc, cx, cy, 7, on ? c : RGB(50, 50, 50), RGB(15, 15, 15));
+	if (on) b160_disc(dc, cx - 2, cy - 2, 2, RGB(255, 235, 235), c);
+}
+
+/* Value (dB, -20 .. +10) -> angle of the VU needle in radians */
+static double b160_vu_ang(double v) {
+	return (-40.0 + 80.0 * (v + 20.0) / 30.0) * B160_PI / 180.0;
+}
+
+/* VU meter: amber window, arc scale -20 .. +10 with the 0..+10 part in red, needle moving with the output level. */
+static void b160_draw_vu(HDC dc) {
+	RECT r;
+	POINT pt[61];
+	int w, h, px, py, R, y, v, i, sv;
+	double a, vu = g_b160_vu;
+	char b[8];
+
+	b160_vu_rect(&r);
+	w = r.right - r.left;
+	h = r.bottom - r.top;
+	fill_rect(dc, r.left - 8, r.top - 8, w + 16, h + 16, RGB(95, 95, 100)); /* bezel */
+	fill_rect(dc, r.left - 4, r.top - 4, w + 8, h + 8, RGB(20, 20, 22));
+	for (y = 0; y < h; y++) /* window: vertical amber gradient */
+		fill_rect(dc, r.left, r.top + y, w, 1, RGB(255 - 15 * y / h, 236 - 96 * y / h, 160 - 150 * y / h));
+	sv = SaveDC(dc);
+	IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
+	px = (r.left + r.right) / 2;
+	py = r.bottom + 30;
+	R = h * 85 / 100;
+	for (i = 0; i <= 60; i++) { /* the arc */
+		a = b160_vu_ang(-20.0 + i * 0.5);
+		pt[i].x = px + (int) (R * sin(a));
+		pt[i].y = py - (int) (R * cos(a));
+	}
+	{
+		HPEN dk = CreatePen(PS_SOLID, 1, RGB(70, 45, 10)), rd = CreatePen(PS_SOLID, 3, RGB(200, 35, 25));
+		HGDIOBJ op = SelectObject(dc, dk);
+		Polyline(dc, pt, 41); /* -20 .. 0 */
+		SelectObject(dc, rd);
+		Polyline(dc, pt + 40, 21); /* 0 .. +10 */
+		for (v = -20; v <= 10; v++) { /* ticks: long every 5 dB, with a label */
+			int len = (v % 5 == 0) ? 10 : 5;
+			a = b160_vu_ang(v);
+			SelectObject(dc, v >= 0 ? rd : dk);
+			MoveToEx(dc, px + (int) (R * sin(a)), py - (int) (R * cos(a)), NULL);
+			LineTo(dc, px + (int) ((R - len) * sin(a)), py - (int) ((R - len) * cos(a)));
+			if (v % 5 == 0) {
+				snprintf(b, sizeof b, v > 0 ? "+%d" : "%d", v);
+				text(dc, g_tiny, v >= 0 ? RGB(170, 30, 20) : RGB(70, 45, 10), px + (int) ((R + 14) * sin(a)) - 18,
+						py - (int) ((R + 14) * cos(a)) - 6, 36, 12, DT_CENTER | DT_VCENTER, b);
+			}
+		}
+		SelectObject(dc, op);
+		DeleteObject(dk);
+		DeleteObject(rd);
+	}
+	text(dc, g_smallbold, RGB(150, 40, 20), r.left, r.bottom - 40, w, 14, DT_CENTER | DT_VCENTER, "DECIBELS");
+	if (vu < -22.0) vu = -22.0;
+	if (vu > 11.0) vu = 11.0;
+	a = b160_vu_ang(vu);
+	b160_line(dc, 2, RGB(30, 20, 10), px, py, px + (int) ((R + 12) * sin(a)), py - (int) ((R + 12) * cos(a)));
+	RestoreDC(dc, sv);
+}
+
+/* The whole faceplate. */
+static void b160_draw(HDC dc) {
+	static const char *const thr_l[6] = {"0.01", "0.05", "0.1", "0.5", "1", "5"};
+	static const double thr_v[6] = {0.01, 0.05, 0.1, 0.5, 1.0, 5.0};
+	static const double gain_p[7] = {0.0, 1.0 / 6, 2.0 / 6, 3.0 / 6, 4.0 / 6, 5.0 / 6, 1.0}; /* -6 .. +12 every 3 dB */
+	static const char *const gain_l[7] = {"-6", "-3", "0", "+3", "+6", "+9", "+12"};
+	static const char *const rat_l[B160_NRAT] = {"1:1.1", NULL, NULL, NULL, NULL, "1:2", NULL, NULL, NULL, "1:4",
+			NULL, NULL, NULL, "1:10", NULL, "1:50"};
+	double rat_p[B160_NRAT], tp[6];
+	RECT f, r, led;
+	int k, cx, cy, og = out_gid(g_out), on = g_dyn_on[og] == 1;
+	static const char *const title[BK_N] = {"THRESHOLD", "COMPRESSION", "OUTPUT GAIN"};
+
+	b160_face_rect(&f);
+	fill_rect(dc, f.left, f.top, f.right - f.left, f.bottom - f.top, RGB(46, 48, 46)); /* panel */
+	fill_rect(dc, f.left, f.top, 12, f.bottom - f.top, RGB(112, 72, 42));                /* wooden cheeks */
+	fill_rect(dc, f.right - 12, f.top, 12, f.bottom - f.top, RGB(112, 72, 42));
+	SetBkMode(dc, TRANSPARENT);
+	for (k = 0; k < B160_NRAT; k++) rat_p[k] = (double) k / (B160_NRAT - 1);
+	for (k = 0; k < 6; k++) tp[k] = grid_frac(&G_B160_THR, thr_v[k]);
+	for (k = 0; k < BK_N; k++) {
+		b160_knob_c(k, &cx, &cy);
+		text(dc, g_bold, RGB(235, 235, 230), cx - 80, f.top + 12, 160, 22, DT_CENTER | DT_VCENTER, title[k]);
+		if (k == BK_THR)        b160_draw_knob(dc, k, cx, cy, tp, thr_l, 6);
+		else if (k == BK_RATIO) b160_draw_knob(dc, k, cx, cy, rat_p, rat_l, B160_NRAT);
+		else                    b160_draw_knob(dc, k, cx, cy, gain_p, gain_l, 7);
+	}
+	b160_led_rect(&led);
+	b160_knob_c(BK_THR, &cx, &cy);
+	text(dc, g_tiny, RGB(225, 225, 220), cx - 100, led.top + 7, 66, 14, DT_RIGHT | DT_VCENTER, "BELOW");
+	b160_draw_led(dc, cx - 26, led.top + 14, g_b160_ab == 0, RGB(255, 40, 30));
+	b160_draw_led(dc, cx + 26, led.top + 14, g_b160_ab == 1, RGB(255, 40, 30));
+	text(dc, g_tiny, RGB(225, 225, 220), cx + 36, led.top + 7, 66, 14, DT_LEFT | DT_VCENTER, "ABOVE");
+	b160_power_rect(&r);
+	text(dc, g_smallbold, RGB(235, 235, 230), r.left - 10, r.top - 20, r.right - r.left + 20, 16, DT_CENTER | DT_VCENTER, "POWER");
+	fill_rect(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, on ? RGB(255, 190, 40) : RGB(95, 70, 15));
+	DrawEdge(dc, &r, EDGE_SUNKEN, BF_RECT);
+	b160_draw_vu(dc);
+	b160_vu_rect(&r);
+	text(dc, g_bold, RGB(210, 45, 38), r.left, r.bottom + 28, 44, 24, DT_LEFT | DT_VCENTER, "bdx");
+	text(dc, g_bold, RGB(245, 245, 240), r.left + 44, r.bottom + 28, 60, 24, DT_LEFT | DT_VCENTER, "160");
+	text(dc, g_small, RGB(235, 235, 230), r.left, r.bottom + 52, 200, 16, DT_LEFT | DT_VCENTER, "Compressor/Limiter");
+}
+
+/* ---- mouse ---- */
+static int g_b160_k;                       /* knob being turned */
+static int g_b160_y0;                      /* mouse Y at the start of the drag */
+static double g_b160_f0;                   /* pointer position at the start of the drag */
+
+/* Click on a knob (starts a drag) or on POWER (toggles the dynamics); returns 1 when it was used. */
+static int b160_click(int x, int y) {
+	RECT r;
+	POINT p;
+	int k, cx, cy;
+
+	p.x = x;
+	p.y = y;
+	b160_power_rect(&r);
+	if (PtInRect(&r, p)) {
+		toggle_dyn();
+		return 1;
+	}
+	for (k = 0; k < BK_N; k++) {
+		b160_knob_c(k, &cx, &cy);
+		if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= (B160_KR + 6) * (B160_KR + 6)) {
+			g_drag = DRAG_B160;
+			g_b160_k = k;
+			g_b160_y0 = y;
+			g_b160_f0 = b160_frac(k);
+			SetCapture(g_wnd);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* Double-click on OUTPUT GAIN: 0 dB. The other knobs are left to the click (a double-click can start a drag). */
+static int b160_dblclick(int x, int y) {
+	int cx, cy;
+
+	b160_knob_c(BK_GAIN, &cx, &cy);
+	if ((x - cx) * (x - cx) + (y - cy) * (y - cy) > (B160_KR + 6) * (B160_KR + 6)) return 0;
+	set_dyp(DY_GAINK, 0.0f);
+	wSetTokenFloat(SRC[out_gid(g_out)].dyn_gain, 0.0f);
+	return 1;
+}
+
+/* Knob drag: 150 pixels of mouse travel = the whole range. The value is sent at the next tick (dy_put). */
+static void b160_drag(int y) {
+	dy_put(b160_param(g_b160_k), b160_val(g_b160_k, g_b160_f0 + (double) (g_b160_y0 - y) / 150.0));
+}
+
 /* Click in the DYN panel: buttons and menus act at once, handles and sliders start a drag. */
 static void dyn_click(int x, int y) {
 	int what, idx, k;
@@ -3616,6 +4050,7 @@ static void dyn_click(int x, int y) {
 	const Src *o = &SRC[out_gid(g_out)];
 
 	what = dy_hit(x, y, &idx);
+	if (dy_b160() && what == DH_NONE && b160_click(x, y)) return; /* knobs and POWER of the faceplate */
 	dy_head_rects(&on, &mdl, &ks, &kf, &kso);
 	switch (what) {
 	case DH_ON:
@@ -3628,6 +4063,7 @@ static void dyn_click(int x, int y) {
 			dy_clear_params(); /* the numbered parameters mean something else with another model */
 			set_dy_mdl(k);
 			g_dy_reread = 1;
+			g_dy_reread_t = GetTickCount() + DY_SETTLE_MS; /* let the console load the model first */
 		}
 		break;
 	case DH_KSRC:
@@ -3685,6 +4121,7 @@ static void dyn_dblclick(int x, int y) {
 	const Src *o = &SRC[out_gid(g_out)];
 
 	what = dy_hit(x, y, &idx);
+	if (dy_b160() && what == DH_NONE && b160_dblclick(x, y)) return;
 	if (what == DH_SLIDER && idx == DS_GAIN) {
 		set_dyp(DY_GAINK, 0.0f);
 		wSetTokenFloat(o->dyn_gain, 0.0f);
@@ -3967,7 +4404,7 @@ static const char USAGE[] =
 		"  -o  output at launch (default: bus1):\n"
 		"        bus1..bus16  mtx1..mtx8  main1..main4\n"
 		"  -l  0/1: output user choice unlocked/locked\n"
-		"  -v  view at launch: mixer (default), eq (EQ of the output) or dyn (dynamics of the output)";
+		"  -v  view at launch: mixer (default), eq (EQ of the output) or dyn (DYN of the output)";
 
 /* Lower case, without blanks: "CH 1-12" and "ch1-12" compare equal. */
 static void norm_name(const char *in, char *out, size_t n) {
