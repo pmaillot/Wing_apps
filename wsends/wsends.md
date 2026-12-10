@@ -56,4 +56,4 @@ The scribble-strip colors use the console' scribble LED state and 18 color indic
 In addition to the **Mixer** panel, the user can manage all **EQ** parameters of the selected output channel. All changes/updates are bi-directional. This is currently valid only for the WING STD EQ model.
 
 ## DYN panel
-In addition to the **Mixer**  and **EQ** panels, the user can manage all **DYN** (Compressor or Expander) parameters of the selected output channel. All changes/updates are bi-directional. This is currently valid only for the WING COMPRESSOR and WING EXPANDER DYN models.
+In addition to the **Mixer**  and **EQ** panels, the user can manage all **DYN** (Compressor or Expander) parameters of the selected output channel. All changes/updates are bi-directional. This is currently valid only for WING COMPRESSOR, WING EXPANDER, and B160 DYN models. B160 has been added as a further test for ClaudeAI; Quite a bit of adjusting and testing but in the end, it shows adding models is (of course) possible.
