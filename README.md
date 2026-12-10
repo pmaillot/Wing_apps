@@ -27,8 +27,11 @@ A WING sends/monitors application you can use as a remote control tool for your 
   <tbody style="border: none">
     <tr style="border: none">
       <td style="border: none"><img width="90%" src="https://github.com/user-attachments/assets/cc04fe4c-4d33-4d3d-a4ae-5e8c6c36af3c" /></td>
-      <td style="border: none"><img width="90%" src="https://github.com/user-attachments/assets/71133cbb-4ab6-4303-bd98-e619e1d21f6b" />
-</td>
+      <td style="border: none"><img width="90%" src="https://github.com/user-attachments/assets/71133cbb-4ab6-4303-bd98-e619e1d21f6b" /></td>
+    </tr>
+       <tr style="border: none">
+      <td style="border: none"><img width="90%" src="https://github.com/user-attachments/assets/425bbb67-32c5-4e91-9bc1-d2553e16b1b3" /></td>
+      <td style="border: none"><img width="90%" src="https://github.com/user-attachments/assets/768eb543-5636-453c-9fb4-3b83cc1c881e" /></td>
     </tr>
   </tbody>
 </table>
