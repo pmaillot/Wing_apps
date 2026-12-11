@@ -19,6 +19,8 @@ WING banks can be selected, adjusting the application window size to minimize sc
 <img width="100%" src="https://github.com/user-attachments/assets/506c9b27-3820-4884-8c2c-b5ac06fceeae" />
 
 <br />
+<br />
+<br />
 
 ## wsends v 0.3.0 - (c) 2026 - Patrick-Gilles Maillot
 A WING sends/monitors application you can use as a remote control tool for your monitor or in-ear mixing needs; It provides a selected output (which can be locked so the end-user doesn't mess up with someone else's monitor), interfacing with a real console over the network (automatically finding the console), and providing fader, on/off, tap/post/grp, and when applicable, pan for all sends to the selected output. The user can therefore create and manage his/her own mix for in-ear or monitoring. WING banks can be selected from buttons situated on the left side of the application, adjusting the window size and optimize screen space use. This application has been created with the help from ClaudeAI, using wapi; It intentionally shares many similarities with wpanel.
@@ -36,6 +38,8 @@ A WING sends/monitors application you can use as a remote control tool for your 
   </tbody>
 </table>
 
+<br />
+<br />
 <br />
 
 ## wplayer v 1.5 - (c) 2021-2026 - Patrick-Gilles Maillot
@@ -63,6 +67,8 @@ with a dark mode.
 </table>
 
 <br />
+<br />
+<br />
 
 ## wtap v 1.3 - (c) 2019-26 - Patrick-Gilles Maillot
 
@@ -71,5 +77,18 @@ A wapi-based Windows program to manage Tap Tempo for any delay capable WING effe
 <br />
 <img width=40%" src="https://github.com/user-attachments/assets/8afbd3cb-f4f8-4c01-a870-ecb586490736" />
 
+<br />
+<br />
+<br />
+
+## wautorec v 1.00 - (c) 2026 - Patrick-Gilles Maillot
+
+**wautorec**: A wapi-based Windows program to help with automatically starting recording for you based on the state, fader level or even sound coming out your WING Mains!
+You can select SD card(s)  or DAW for recording, act manually with starting or stopping recording by hand, on a time/duration or WIng event triggers basis and add markers on an on-going recording. 
+By default, Main 1 unmuting is the active trigger action for starting recording on SD1.
+If using meter levels for controlling recording start/stop, a delay after which recording will stop if audio meters are kept below the meter threshold can be set up to 60mns.
+
+<br />
+<img width="50%" src="https://github.com/user-attachments/assets/e5862831-61e1-4e7a-8761-22b5e5c8dfc8" />
 
 --------------------------------------------------------------------------------------
