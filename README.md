@@ -16,7 +16,7 @@ gcc -O3 -Wall -I<wapi include dir> -o <app>.exe <app>.c -L<wapi lib dir> -lwapi 
 ## wpanel v 0.1.6 - (c) 2026 - Patrick-Gilles Maillot
 A WING panel interface you can use as a remote surface or control tool for your mixing needs; It provides the standard WING strips in a computer window,  interfacing with a real console over the network (automatically finding the console), and providing pre/post fader meter/dyn/gate feedback as well as Select/Solo/Mute/Fader controls in both directions.
 WING banks can be selected, adjusting the application window size to minimize screen space use. FX controls are not part of the app at this time.
-<img width="100%" src="https://github.com/user-attachments/assets/064f325b-086e-4226-b73d-3c11f663c9d9" />
+<img width="100%" src="https://github.com/user-attachments/assets/506c9b27-3820-4884-8c2c-b5ac06fceeae" />
 
 <br />
 
