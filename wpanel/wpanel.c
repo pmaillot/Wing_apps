@@ -61,6 +61,8 @@
  *          - overflow handling no longer blocks the GUI; it triggers a resync instead
  *          - fixes: stale CLIP LED state after bank change, tick count wrap in CLIP hold
  * v 0.1.7: Command-line options: -i <ip address>, -p <panel> (see parse_args)
+ * v 0.1.8: Pan slider on every strip but the DCAs, between the meter and MUTE (bow-tie look; drag left / right,
+ *          double-click = center); read from and written to the console, both ways
  *
  * Usage: wpanel [-i <ip address>] [-p <panel>] [-h]
  *   -i  address of the WING to connect to (default: search the network)
@@ -105,13 +107,14 @@
  * or unlinked channel.Color follows the same logic: 'dcol' ($col) is what is displayed,
  * 'col' the strip's own setting. */
 typedef struct {
-	wtoken mute, solo, name, col, fdr, dname, dyn_on, gate_on, clink, led, dcol;
+	wtoken mute, solo, name, col, fdr, dname, dyn_on, gate_on, clink, led, dcol, pan;
 } Source;
 #define NSRC 92
 static Source SRC[NSRC];
 #define HAS_DYN(s)  ((s) < 76)       /* DCAs (76..91) have no dynamics, nor meters, nor $name/$col */
 #define HAS_GATE(s) ((s) < 40)       /* only the input channels have a gate */
 #define HAS_LINK(s) ((s) < 48)       /* "link to source" exists on channels and aux only */
+#define HAS_PAN(s)  ((s) < 76)       /* every strip but the DCAs has a pan */
 
 /* wapi token definitions:
  *
@@ -121,12 +124,12 @@ static Source SRC[NSRC];
  * strips, and the table is filled in with a loop at start-up. */
 
 #define FIELDS(P, N) {P##_##N##_MUTE, P##_##N##_$SOLO, P##_##N##_NAME, P##_##N##_COL, \
-                      P##_##N##_FDR,  P##_##N##_$NAME, P##_##N##_DYN_ON, GATE_##P(N), LINK_##P(N), P##_##N##_LED, P##_##N##_$COL}
+                      P##_##N##_FDR,  P##_##N##_$NAME, P##_##N##_DYN_ON, GATE_##P(N), LINK_##P(N), P##_##N##_LED, P##_##N##_$COL, P##_##N##_PAN}
 /* DCA: no $name, $col, dyn, gate or link tokens. Name and colour are read from
  * their own tokens; the unused dyn_on, gate_on and clink slots are 0 (never used,
  * see HAS_DYN, HAS_GATE and HAS_LINK) */
 #define FIELDS_DCA(P, N) {DCA_##N##_MUTE, DCA_##N##_$SOLO, DCA_##N##_NAME, DCA_##N##_COL, \
-                       DCA_##N##_FDR,  DCA_##N##_NAME, 0, 0, 0, DCA_##N##_LED, DCA_##N##_COL}
+                       DCA_##N##_FDR,  DCA_##N##_NAME, 0, 0, 0, DCA_##N##_LED, DCA_##N##_COL, 0}
 #define GATE_CH(N)     CH_##N##_GATE_ON         /* only input channels have a gate; */
 #define GATE_AUX(N)   AUX_##N##_DYN_ON          /* the others reuse the DYN token   */
 #define GATE_BUS(N)   BUS_##N##_DYN_ON          /* (it is never used, see HAS_GATE) */
@@ -151,7 +154,7 @@ static void add_family(int first, int count, Source a, Source b) {
 }
 
 /* ---- token -> (source, field) table, for event dispatch ------------------ */
-enum {F_MUTE, F_SOLO, F_DCOL, F_COL, F_LED, F_DYN, F_GATE, F_LINK, F_FDR, F_DNAME, NFIELDS};
+enum {F_MUTE, F_SOLO, F_DCOL, F_COL, F_LED, F_DYN, F_GATE, F_LINK, F_FDR, F_DNAME, F_PAN, NFIELDS};
 typedef struct {
 	int tok;
 	int prio;           /* insertion order: first one wins when a token is shared */
@@ -198,6 +201,7 @@ static void build_token_table(void) {
 		if (HAS_GATE(s)) tt_add(&n, (int) SRC[s].gate_on, s, F_GATE);
 		if (HAS_LINK(s)) tt_add(&n, (int) SRC[s].clink, s, F_LINK);
 		tt_add(&n, (int) SRC[s].fdr, s, F_FDR);
+		if (HAS_PAN(s))  tt_add(&n, (int) SRC[s].pan, s, F_PAN);
 		tt_add(&n, (int) SRC[s].dname, s, F_DNAME);
 	}
 	qsort(g_tt, (size_t) n, sizeof(TokEnt), tt_sort_cmp);
@@ -240,7 +244,7 @@ static const Bank BANKS[] = {
 #define NSTRIP (4 * GROUP) /* max number of strips shown at once (4 groups of 4) */
 
 /* ---- layout (pixels) ----------------------------------------------------- */
-#define WPANEL_VERSION "0.1.7"
+#define WPANEL_VERSION "0.1.8"
 #define WPANEL_TITLE   "wpanel - (c) 2026 - Patrick-Gilles Maillot - v " WPANEL_VERSION
 
 #define STRIP_W      90
@@ -263,7 +267,12 @@ static const Bank BANKS[] = {
 #define H_SOLO       H_BTN        /* SOLO button height                        */
 #define Y_METER      (Y_SOLO + H_SOLO + Y_MARGIN)
 #define H_METER      96           /* meter panel height                        */
-#define Y_MUTE       (Y_METER + H_METER + Y_MARGIN)
+#define Y_PAN        (Y_METER + H_METER + 4)   /* pan slider, between the meter and MUTE */
+#define PAN_SL_H     22           /* height of the pan slider                  */
+#define H_PAN        PAN_SL_H
+#define PAN_TRK_L    (X_BTN + 6)  /* travel of the thumb: distance from the strip edge ... */
+#define PAN_TRK_W    (STRIP_W - 2 * PAN_TRK_L)   /* ... and length (the range -100 .. +100) */
+#define Y_MUTE       (Y_PAN + H_PAN + 4)
 #define H_MUTE       38           /* MUTE button height                        */
 
 #define H_FDR        210          /* fader height 10 to -oo                    */
@@ -348,7 +357,8 @@ static int Mainloop = 1;
 static HWND g_metermode;
 static HWND g_wnd, g_ip, g_clrsolo, g_connect, g_status, g_sellbl, g_bankbtn[NBANK];
 static HFONT g_font, g_bold, g_small, g_smallbold, g_tiny;
-static HBRUSH g_bg;
+static HBRUSH g_bg, g_br_pan_box, g_br_pan_tri, g_br_pan_val; /* pan slider: box, bow-tie, filled part */
+static HPEN g_pen_pan;
 static int g_connected = 0;
 static int g_stat_solo = -1; /* console's "any solo active" status: -1 unknown, 0, 1 */
 static int g_clr_shown = 0; /* ClrSolo button state last drawn (1 = yellow) */
@@ -364,6 +374,8 @@ static int g_mute[NSRC], g_solo[NSRC], g_col[NSRC]; /* -1 = unknown */
 static int g_led[NSRC];   /* scribble light: -1 unknown, 0 off, 1 on */
 static float g_fdr[NSRC]; /* dB */
 static int g_fdr_ok[NSRC];
+static float g_pan[NSRC]; /* -100 .. +100 */
+static int g_pan_ok[NSRC];
 static char g_name[NSRC][S_STRINGS];
 static int g_name_ok[NSRC];    /* g_name holds a value read from / pushed by the console */
 static int g_name_dirty[NSRC]; /* re-read this name from the console */
@@ -391,6 +403,11 @@ static int g_drag = -1; /* strip whose fader is being dragged */
 static int g_drag_dy; /* grab offset inside the handle (px) */
 static float g_drag_last; /* last dB value computed while dragging */
 static int g_drag_pend;   /* g_drag_last still has to be sent      */
+static int g_pdrag = -1;  /* strip whose pan slider is being dragged */
+static int g_pdrag_x0;    /* mouse X when the slider was grabbed    */
+static float g_pdrag_p0;  /* pan value when the slider was grabbed  */
+static float g_pdrag_last;/* last pan computed while dragging       */
+static int g_pdrag_pend;  /* g_pdrag_last still has to be sent      */
 static HWND g_edit; /* inline name editor, or NULL        */
 static int g_edit_strip = -1;
 static int g_edit_commit;
@@ -499,7 +516,7 @@ static void set_status(const char *msg) {
 
 /* ---- zones of a strip: used to repaint only what changed, and by paint() to
  * draw only what is dirty. ---------------------------------------------------- */
-enum {ZV_SCRIB, ZV_SEL, ZV_SELTOP, ZV_SOLO, ZV_METER, ZV_MUTE, ZV_FDR};
+enum {ZV_SCRIB, ZV_SEL, ZV_SELTOP, ZV_SOLO, ZV_METER, ZV_MUTE, ZV_FDR, ZV_PAN};
 
 static void zone_rect(int i, int zone, RECT *r) {
 	int sx = strip_x(i), bx = sx + X_BTN;
@@ -528,6 +545,10 @@ static void zone_rect(int i, int zone, RECT *r) {
 	case ZV_MUTE:
 		r->left = bx;  r->right = bx + W_BTN;
 		r->top = Y_MUTE;  r->bottom = Y_MUTE + H_MUTE;
+		break;
+	case ZV_PAN:
+		r->left = sx + 4;  r->right = sx + STRIP_W - 4;
+		r->top = Y_PAN;  r->bottom = Y_PAN + H_PAN;
 		break;
 	default:        /* ZV_FDR: track, scale, handle and numeric readout */
 		r->left = sx + 8;  r->right = sx + STRIP_W;
@@ -638,6 +659,13 @@ static void set_fdr(int s, float v) {
 	invalidate_zone(s, ZV_FDR);
 }
 
+static void set_pan(int s, float v) {
+	if (g_pan_ok[s] && ((g_pan[s] < v + EPSIL) && (g_pan[s] > v - EPSIL))) return;
+	g_pan[s] = v;
+	g_pan_ok[s] = 1;
+	invalidate_zone(s, ZV_PAN);
+}
+
 static void set_name(int s, const char *str) {
 	g_name_ok[s] = 1;
 	if (strncmp(g_name[s], str, sizeof g_name[s] - 1) == 0) return;
@@ -681,6 +709,8 @@ static void reset_data(void) {
 		g_mute[s] = g_solo[s] = g_col[s] = g_led[s] = -1;
 		g_fdr_ok[s] = 0;
 		g_fdr[s] = 0;
+		g_pan_ok[s] = 0;
+		g_pan[s] = 0;
 		g_name[s][0] = '\0';
 		g_name_ok[s] = 0;
 		g_name_dirty[s] = 0;
@@ -703,6 +733,8 @@ static void disconnect(const char *why) {
 	g_meter_port_ok = 0;
 	g_drag = -1;
 	g_drag_pend = 0;
+	g_pdrag = -1;
+	g_pdrag_pend = 0;
 	g_edit_commit = 0; /* drop any half-typed name */
 	finish_edit();
 	reset_data();
@@ -735,6 +767,8 @@ static void read_source(int s) {
 	if (wGetTokenIntTimed(SRC[s].solo, &v, RESYNC_WAIT_US) == WSUCCESS) set_solo(s, v ? 1 : 0);
 	if (!(g_drag >= 0 && s == g_base + g_drag) /* don't fight the mouse */
 			&& wGetTokenFloatTimed(SRC[s].fdr, &f, RESYNC_WAIT_US) == WSUCCESS) set_fdr(s, f);
+	if (HAS_PAN(s) && !(g_pdrag >= 0 && s == g_base + g_pdrag)
+			&& wGetTokenFloatTimed(SRC[s].pan, &f, RESYNC_WAIT_US) == WSUCCESS) set_pan(s, f);
 	if (HAS_DYN(s) && wGetTokenIntTimed(SRC[s].dyn_on, &v, RESYNC_WAIT_US) == WSUCCESS) set_dyn_on(s, v ? 1 : 0);
 	if (HAS_GATE(s) && wGetTokenIntTimed(SRC[s].gate_on, &v, RESYNC_WAIT_US) == WSUCCESS) set_gate_on(s, v ? 1 : 0);
 	if (HAS_LINK(s) && wGetTokenIntTimed(SRC[s].clink, &v, RESYNC_WAIT_US) == WSUCCESS) set_link(s, v ? 1 : 0);
@@ -991,6 +1025,7 @@ static void handle_event(const wTV *e) {
 	case F_GATE:  set_gate_on(s, ev_int(e) ? 1 : 0); break;
 	case F_LINK:  set_link(s, ev_int(e) ? 1 : 0); g_name_dirty[s] = 1; g_dirty_any = 1; break;
 	case F_FDR:   if (!(g_drag >= 0 && s == g_base + g_drag)) set_fdr(s, ev_float(e)); break;
+	case F_PAN:   if (!(g_pdrag >= 0 && s == g_base + g_pdrag)) set_pan(s, ev_float(e)); break;
 	case F_DNAME: /* $name is truly representing what's on WING scribbles */
 		set_name(s, (e->type == S32 && e->d.sdata) ? e->d.sdata : "");
 		break;
@@ -1003,6 +1038,10 @@ static void flush_drag(void) {
 	if (g_drag >= 0 && g_drag_pend) {
 		g_drag_pend = 0;
 		if (g_connected) wSetTokenFloat(TOK(g_drag).fdr, g_drag_last);
+	}
+	if (g_pdrag >= 0 && g_pdrag_pend) {
+		g_pdrag_pend = 0;
+		if (g_connected) wSetTokenFloat(TOK(g_pdrag).pan, g_pdrag_last);
 	}
 }
 
@@ -1154,6 +1193,29 @@ static void drag_fader(int y) {
 	set_fdr(g_base + g_drag, (float) db);
 }
 
+/* Immediate write (double-click: pan back to center). */
+static void send_pan(int i, float pan) {
+	wSetTokenFloat(TOK(i).pan, pan);
+	set_pan(g_base + i, pan);
+}
+
+/* Follow the mouse while a pan slider is dragged: the whole track (PAN_TRK_W pixels) is the range
+ * -100 .. +100; the display follows at once, the value is sent by the next tick (flush_drag). */
+static void drag_pan(int x) {
+	float p;
+
+	if (g_pdrag < 0) return;
+	p = g_pdrag_p0 + (float) ((x - g_pdrag_x0) * 200.0 / PAN_TRK_W);
+	if (p > 100.0f) p = 100.0f;
+	if (p < -100.0f) p = -100.0f;
+	p = (float) (int) (p + (p >= 0 ? 0.5f : -0.5f));
+	if (p > -2.0f && p < 2.0f) p = 0.0f; /* snap to center */
+	if ((p > g_pdrag_last - EPSIL) && (p < g_pdrag_last + EPSIL)) return; /* nothing new */
+	g_pdrag_last = p;
+	g_pdrag_pend = 1;
+	set_pan(g_base + g_pdrag, p);
+}
+
 /* ---- inline name editor -------------------------------------------------- */
 static LRESULT CALLBACK edit_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 	if (m == WM_KEYDOWN && (w == VK_RETURN || w == VK_ESCAPE)) {
@@ -1212,7 +1274,7 @@ static void start_edit(int i) {
 }
 
 /* ---- mouse hit-testing --------------------------------------------------- */
-enum {Z_NONE, Z_SCRIB, Z_SEL, Z_SOLO, Z_MUTE, Z_FDR, Z_DYN, Z_GATE, Z_LINK};
+enum {Z_NONE, Z_SCRIB, Z_SEL, Z_SOLO, Z_MUTE, Z_FDR, Z_DYN, Z_GATE, Z_LINK, Z_PAN};
 
 static int hit(int x, int y, int *zone) {
 	int i;
@@ -1226,6 +1288,7 @@ static int hit(int x, int y, int *zone) {
 		else if (x >= bx && x < bx + W_BTN && y >= Y_SEL && y < Y_SEL + H_SEL)     *zone = Z_SEL;
 		else if (x >= bx && x < bx + W_BTN && y >= Y_SOLO && y < Y_SOLO + H_SOLO)  *zone = Z_SOLO;
 		else if (x >= bx && x < bx + W_BTN && y >= Y_MUTE && y < Y_MUTE + H_MUTE)  *zone = Z_MUTE;
+		else if (HAS_PAN(g_base + i) && x >= bx && x < bx + W_BTN && y >= Y_PAN && y < Y_PAN + H_PAN) *zone = Z_PAN;
 		else if (x >= bx && x < bx + 30 && y >= Y_METER + 2 && y < Y_METER + 16 && HAS_DYN(g_base + i))   *zone = Z_DYN;
 		else if (x >= bx&& x < bx + 30 && y >= Y_METER + 80 && y < Y_METER + 94 && HAS_GATE(g_base + i))  *zone = Z_GATE;
 		else if (x >= sx + 11 && x < sx + 51 && y >= Y_FDR_TOP - H_FDR_EXT && y <= Y_FDR_BOT + H_FDR_EXT) *zone = Z_FDR;
@@ -1259,6 +1322,16 @@ static void click(int x, int y) {
 	case Z_GATE:
 		toggle_gate(i);
 		break;
+	case Z_PAN: {
+		int s = g_base + i;
+		g_pdrag = i;
+		g_pdrag_x0 = x;
+		g_pdrag_p0 = g_pan_ok[s] ? g_pan[s] : 0.0f;
+		g_pdrag_last = 1e30f;
+		g_pdrag_pend = 0;
+		SetCapture(g_wnd);
+		break;
+	}
 	case Z_FDR: {
 		int s = g_base + i;
 		int cy = g_fdr_ok[s] ? fader_y(fader_t(g_fdr[s])) : 0;
@@ -1276,7 +1349,7 @@ static void click(int x, int y) {
 	}
 }
 
-/* Left button double-clicked: scribble strip = rename, fader = back to 0 dB. */
+/* Left button double-clicked: scribble strip = rename, fader = back to 0 dB, pan = center. */
 static void dblclick(int x, int y) {
 	int zone, i;
 
@@ -1286,14 +1359,16 @@ static void dblclick(int x, int y) {
 	if (zone == Z_LINK)       toggle_link(i);   /* a single click does nothing here */
 	else if (zone == Z_SCRIB) start_edit(i);
 	else if (zone == Z_FDR)   send_fader(i, 0.0);
+	else if (zone == Z_PAN)   send_pan(i, 0.0f);
 	else                      click(x, y);      /* fast double-tap on a button */
 }
 
-/* End of a fader drag: the last value always reaches the console. */
+/* End of a fader or pan drag: the last value always reaches the console. */
 static void end_drag(void) {
-	if (g_drag >= 0) {
+	if (g_drag >= 0 || g_pdrag >= 0) {
 		flush_drag();
 		g_drag = -1;
+		g_pdrag = -1;
 		if (GetCapture() == g_wnd) ReleaseCapture();
 	}
 }
@@ -1527,6 +1602,38 @@ static int zone_dirty(const RECT *dirty, int i, int zone) {
 	return IntersectRect(&x, dirty, &z);
 }
 
+/* Pan slider: a dark rounded box holding a "bow tie" (two triangles meeting at the centre, one per side).
+ * The part of the bow tie between the centre and the thumb is filled in blue, the thumb is a white bar.
+ * y = top of the slider (PAN_SL_H high). */
+static void draw_pan(HDC dc, int sx, int y, int ok, float pan) {
+	int bx = sx + X_BTN, cx = sx + STRIP_W / 2, half = PAN_TRK_W / 2, cy = y + PAN_SL_H / 2;
+	int xb = cx + (int) ((ok ? pan : 0.0f) / 100.0f * half + ((ok && pan < 0.0f) ? -0.5f : 0.5f));
+	int dx = xb > cx ? xb - cx : cx - xb, hh = 7;   /* hh: half height of the bow tie at its ends */
+	POINT tri[3];
+	HGDIOBJ op, ob;
+
+	fill_rect(dc, sx + 4, y, STRIP_W - 8, PAN_SL_H + 1, C_BG);
+	op = SelectObject(dc, g_pen_pan);
+	ob = SelectObject(dc, g_br_pan_box);
+	RoundRect(dc, bx, y, bx + W_BTN, y + PAN_SL_H, 6, 6);
+	SelectObject(dc, GetStockObject(NULL_PEN));
+	SelectObject(dc, g_br_pan_tri);
+	tri[0].x = cx - half;  tri[0].y = cy - hh;  tri[1].x = cx - half;  tri[1].y = cy + hh;  tri[2].x = cx;  tri[2].y = cy;
+	Polygon(dc, tri, 3);                        /* left side */
+	tri[0].x = cx + half;  tri[1].x = cx + half;
+	Polygon(dc, tri, 3);                        /* right side */
+	if (ok && dx > 0) {                         /* filled part: from the centre to the thumb */
+		SelectObject(dc, g_br_pan_val);
+		tri[0].x = cx;  tri[0].y = cy;
+		tri[1].x = xb;  tri[1].y = cy - hh * dx / half;
+		tri[2].x = xb;  tri[2].y = cy + hh * dx / half;
+		Polygon(dc, tri, 3);
+	}
+	SelectObject(dc, op);
+	SelectObject(dc, ob);
+	fill_rect(dc, xb - 2, y + 1, 4, PAN_SL_H - 2, ok ? RGB(255, 255, 255) : RGB(110, 110, 114)); /* thumb */
+}
+
 /* Draw strip i, limited to the zones that intersect the dirty rectangle. The
  * font is selected once per run of text, not once per string. */
 static void draw_strip(HDC dc, int i, const RECT *dirty) {
@@ -1571,6 +1678,7 @@ static void draw_strip(HDC dc, int i, const RECT *dirty) {
 	}
 
 	if (zone_dirty(dirty, i, ZV_METER)) draw_meter(dc, i, bx);
+	if (HAS_PAN(s) && zone_dirty(dirty, i, ZV_PAN)) draw_pan(dc, sx, Y_PAN, g_pan_ok[s], g_pan[s]);
 
 	/* fader track and dB scale (cached), handle and numeric readout */
 	if (zone_dirty(dirty, i, ZV_FDR)) {
@@ -1660,6 +1768,10 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	case WM_CREATE:
 		g_wnd = hwnd;
 		g_bg = CreateSolidBrush(C_BG);
+		g_br_pan_box = CreateSolidBrush(RGB(30, 30, 34));
+		g_br_pan_tri = CreateSolidBrush(RGB(84, 84, 90));
+		g_br_pan_val = CreateSolidBrush(RGB(40, 140, 255));
+		g_pen_pan = CreatePen(PS_SOLID, 1, RGB(12, 12, 14));
 		g_font = mkfont(15, FW_NORMAL);
 		g_bold = mkfont(17, FW_BOLD);
 		g_small = mkfont(12, FW_NORMAL);
@@ -1719,6 +1831,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 	case WM_MOUSEMOVE:
 		if (g_drag >= 0 && (wp & MK_LBUTTON)) drag_fader((short) HIWORD(lp));
+		else if (g_pdrag >= 0 && (wp & MK_LBUTTON)) drag_pan((short) LOWORD(lp));
 		return 0;
 
 	case WM_LBUTTONUP:
@@ -1784,6 +1897,10 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		DeleteObject(g_smallbold);
 		DeleteObject(g_tiny);
 		DeleteObject(g_bg);
+		DeleteObject(g_br_pan_box);
+		DeleteObject(g_br_pan_tri);
+		DeleteObject(g_br_pan_val);
+		DeleteObject(g_pen_pan);
 		PostQuitMessage(0);
 		Mainloop = 0;
 		return 0;
