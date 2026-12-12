@@ -1,4 +1,4 @@
-# wsends v 0.3.0 - (c) 2026 - Patrick-Gilles Maillot
+# wsends v 0.4.1 - (c) 2026 - Patrick-Gilles Maillot
 
 A WING sends/monitors application you can use as a remote control tool for your monitor or in-ear mixing needs; It provides a selected output (which can be locked so the end-user doesn't mess up with someone else's monitor),  interfacing with a real console over the network (automatically finding the console), and providing fader, on/off, tap/post/grp, and when applicable, pan for all sends to the selected output. The user can therefore create and manage his/her own mix for in-ear or monitoring.
 WING banks can be selected from buttons situated on the left side of the application, adjusting the window size and optimize screen space use.
@@ -31,9 +31,9 @@ gcc -O3 -Wall -o wsends.exe wsends.c -L../wapi -lwapi -lws2_32 -lgdi32 -mwindows
 
 - **output:** The right-hand strip is the OUTPUT being edited (a BUS, a MATRIX or a MAIN, chosen in the top bar): scribble (name, color), meter, DYN state, MUTE and the output fader. This can be locked to a forced value at launch time.
 - **mixer:** The strips on the left are the SOURCES feeding that output. Each shows what it sends to it: - send fader (level)
-             - ON / OFF of the send
-             - PRE / POST / GRP (group)
-             - pan knob and its OFF / ON / REV selector, only for channel and aux
+             - ON/OFF of the send
+             - PRE/POST/GRP (group)
+             - pan knob and its link OFF/ON/REV selector, only for channel and aux
   
  A column of buttons at the left let the user choose which sources are shown (same idea as wpanel): **CH by 8, by 12, by 16, AUX 1-8, BUS 1-8, 9-16, 1-16,** and **MAIN 1-4** (the only sources a matrix has besides buses). Banks that cannot feed the chosen output are grayed out.
 
