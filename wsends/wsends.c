@@ -54,9 +54,14 @@
  * v 0.2.1: EQ MIX 0..125 (curve scaled by the mix), graph +/-20 dB, tilt direction, no Q for shelves,
  *          BAND SOLO uses $SOLO (EQ SOLO button and $SOLOBD removed), new slider layout
  * v 0.3.0: OUTPUT DYN view (COMP / EXP); the view button opens a menu
- *          -l 1 also grays out and disables the output list
+ * v 0.4.0: -l 1 also grays out and disables the output list
  *          BDX 160 Compressor/Limiter model (B160): faceplate with 3 knobs, BELOW/ABOVE LEDs, POWER and a gain-reduction VU meter;
  *          the DYN model is read again each time the DYN view is opened and after a model change
+ *          pan: the rotary knob is now a bow-tie slider (drag left / right), no value text, a thin line under PRE/POST/GRP;
+ *          the output strip has its own pan slider between the meter and MUTE (read and written on the console, both ways);
+ *          the meter lost its unused GATE row
+ * v 0.4.1: More room around the pan slider (separation line centered), link button as tall as PRE/POST/GRP
+ *          and labeled Lnk OFF / Lnk ON / Lnk REV; no background erase on repaint; lighter BDX 160 drawing
  *
  * Code map (top to bottom): configuration and token families (Src, SFIELDS) - token table and
  * event dispatch - layout and zones - state setters (set_*) - EQ state / read / flush - DYN state /
@@ -286,7 +291,7 @@ static void write_enum(wtoken tok, wtype ty, int state, const char *const *strs,
 /* ---- token -> (id, field) table, for event dispatch ---------------------- */
 enum {F_SON, F_SLVL, F_SPRE, F_SMODE, F_SPAN, F_SPLINK, F_CPAN, /* send fields (id = source); F_CPAN: the source's own pan */
 	F_NAME, F_COL, F_LED, F_CCOL,                           /* scribble (source or output) */
-	F_MUTE, F_FDR, F_DYN,                                   /* output strip                */
+	F_MUTE, F_FDR, F_DYN, F_OPAN,                           /* output strip (F_OPAN: its pan) */
 	F_EQON, F_EQMDL, F_EQMIX, F_EQSOLO, F_EQP,  /* output EQ (F_EQP: id = parameter number) */
 	F_DYMDL, F_DYMIX, F_DYGAIN, F_DYP, F_DSC};              /* output dynamics (F_DYP: id = DYN_n, F_DSC: id = key item) */
 typedef struct {
@@ -345,7 +350,7 @@ static const Bank BANKS[] = {
 #define IDX_OUT NSTRIP     /* strip index of the output strip           */
 
 /* ---- layout (pixels) ----------------------------------------------------- */
-#define WSENDS_VERSION "0.3.0"
+#define WSENDS_VERSION "0.4.1"
 #define WSENDS_TITLE   "wsends - (c) 2026 - Patrick-Gilles Maillot - v " WSENDS_VERSION
 
 #define STRIP_W      90
@@ -360,20 +365,27 @@ static const Bank BANKS[] = {
 #define H_SCRIB      60
 #define Y_ON         (Y_SCRIB + H_SCRIB + Y_MARGIN)
 #define Y_PRE        (Y_ON + H_BTN + 4)
-#define Y_PAN        (Y_PRE + H_BTN + 4)
-#define H_PAN        52           /* knob (34) + value text                    */
-#define KNOB_R       17
-#define Y_PMODE      (Y_PAN + H_PAN + 2)
-#define H_PMODE      22
+#define Y_PANSEP     (Y_PRE + H_BTN + 7)   /* thin separation line between PRE/POST/GRP and the pan slider */
+#define Y_PAN        (Y_PANSEP + 1 + 7)   /* 7 px above and 7 px below the 1 px line */
+#define PAN_SL_H     22           /* height of the pan slider                   */
+#define H_PAN        PAN_SL_H
+#define PAN_TRK_L    (X_BTN + 6)  /* travel of the thumb: distance from the strip edge ... */
+#define PAN_TRK_W    (STRIP_W - 2 * PAN_TRK_L)    /* ... and length (the range -100 .. +100) */
+#define Y_PMODE      (Y_PAN + H_PAN + 3)
+#define H_PMODE      H_BTN   /* same height as the PRE/POST/GRP button */
 /* output strip */
 #define Y_OMETER     Y_ON
-#define H_METER      96
-#define Y_OMUTE      (Y_OMETER + H_METER + Y_MARGIN)
-#define H_OMUTE      38
+#define H_METER      80
+#define Y_OPAN       (Y_OMETER + H_METER + 4)     /* output pan: between the meter and MUTE */
+#define H_OPAN       PAN_SL_H
+#define Y_OMUTE      (Y_OPAN + H_OPAN + 4)
+#define H_OMUTE      34
 
 #define H_FDR        210          /* fader height 10 to -oo                    */
 #define H_FDR_EXT    18           /* extra area top and bottom of fader 10/-oo */
-#define Y_FDR_TOP    (Y_PMODE + H_PMODE + 4 + H_FDR_EXT)
+#define Y_SRC_BOT    (Y_PMODE + H_PMODE + 4)      /* bottom of the controls of a source strip ... */
+#define Y_OUT_BOT    (Y_OMUTE + H_OMUTE + 4)      /* ... and of the output strip: the fader starts under the lower one */
+#define Y_FDR_TOP    ((Y_SRC_BOT > Y_OUT_BOT ? Y_SRC_BOT : Y_OUT_BOT) + H_FDR_EXT)
 #define Y_FDR_BOT    (Y_FDR_TOP + H_FDR)
 #define Y_FDR_READ   (Y_FDR_BOT + H_FDR_EXT)
 #define H_FDR_READ   20
@@ -464,8 +476,8 @@ enum {VIEW_MIXER, VIEW_EQ, VIEW_DYN};
 #define PANEL_VIEW() (g_view != VIEW_MIXER) /* EQ or DYN panel in place of the sources */
 static int g_view = VIEW_MIXER;
 static HFONT g_font, g_bold, g_small, g_smallbold, g_tiny;
-static HBRUSH g_bg, g_br_knob, g_br_knob_off;
-static HPEN g_pen_knob, g_pen_ind, g_pen_ind_off; /* *_off: knob followed from the console only (pan link ON / REV) */
+static HBRUSH g_bg, g_br_pan_box, g_br_pan_tri, g_br_pan_val, g_br_pan_val_off; /* pan slider: box, bow-tie, filled part (_off: followed from the console only, pan link ON / REV) */
+static HPEN g_pen_pan;
 static int g_connected = 0;
 
 static int g_lock = 0;           /* locked [1] or open [0] output choice       */
@@ -493,6 +505,8 @@ static int g_slvl_ok[NSRC_IN], g_span_ok[NSRC_IN];
 static DWORD g_sk_at[NSRC_IN];   /* tick count of the last full read, 0 = never */
 static int g_pan_dirty[NSRC_IN]; /* pan value to be read again (its link mode changed) */
 static int g_dirty_pan;          /* at least one g_pan_dirty is set */
+static float g_opan;                    /* pan of the output strip (-100 .. +100) */
+static int g_opan_ok;
 static float g_cpan[NSRC_IN];    /* the source's own (channel / aux) pan, followed by the send when linked */
 static int g_cpan_ok[NSRC_IN];
 
@@ -540,8 +554,8 @@ static int g_meter_id;
 enum {DRAG_NONE, DRAG_FDR, DRAG_KNOB, DRAG_EQH, DRAG_EQS, DRAG_DYS, DRAG_DYT, DRAG_DYE, DRAG_B160};
 static int g_drag = DRAG_NONE;
 static int g_drag_idx = -1;      /* strip being dragged (IDX_OUT for the output fader) */
-static int g_drag_dy, g_drag_y0;
-static float g_drag_p0;          /* pan value when the knob was grabbed */
+static int g_drag_dy, g_drag_x0;
+static float g_drag_p0;          /* pan value when the slider was grabbed */
 static float g_drag_last;
 static int g_drag_pend;
 
@@ -656,7 +670,7 @@ static void set_status(const char *msg) {
 }
 
 /* ---- zones: repaint only what changed ----------------------------------- */
-enum {ZV_SCRIB, ZV_ON, ZV_PRE, ZV_PAN, ZV_PMODE, ZV_FDR, ZV_METER, ZV_MUTE};
+enum {ZV_SCRIB, ZV_ON, ZV_PRE, ZV_PAN, ZV_PMODE, ZV_FDR, ZV_METER, ZV_MUTE, ZV_OPAN};
 
 /* Rectangle of a zone (ZV_*) of strip i: scribble, meter, buttons, fader... Used for painting and invalidation. */
 static void zone_rect(int i, int zone, RECT *r) {
@@ -677,7 +691,7 @@ static void zone_rect(int i, int zone, RECT *r) {
 		break;
 	case ZV_PAN:
 		r->left = sx + 4;  r->right = sx + STRIP_W - 4;
-		r->top = Y_PAN;  r->bottom = Y_PAN + H_PAN;
+		r->top = Y_PANSEP;  r->bottom = Y_PAN + H_PAN; /* includes the separation line */
 		break;
 	case ZV_PMODE:
 		r->left = bx;  r->right = bx + W_BTN;
@@ -690,6 +704,10 @@ static void zone_rect(int i, int zone, RECT *r) {
 	case ZV_MUTE:
 		r->left = bx;  r->right = bx + W_BTN;
 		r->top = Y_OMUTE;  r->bottom = Y_OMUTE + H_OMUTE;
+		break;
+	case ZV_OPAN:
+		r->left = sx + 4;  r->right = sx + STRIP_W - 4;
+		r->top = Y_OPAN;  r->bottom = Y_OPAN + H_OPAN;
 		break;
 	default: /* ZV_FDR: track, scale, handle and numeric readout */
 		r->left = sx + 8;  r->right = sx + STRIP_W;
@@ -781,6 +799,14 @@ static void set_span(int s, float v) {
 	g_span_ok[s] = 1;
 	inv_gid(s, ZV_PAN);
 }
+/* Pan of the output strip. */
+static void set_opan(float v) {
+	if (g_opan_ok && ((g_opan < v + EPSIL) && (g_opan > v - EPSIL))) return;
+	g_opan = v;
+	g_opan_ok = 1;
+	invalidate_zone_i(IDX_OUT, ZV_OPAN);
+}
+
 static void set_cpan(int s, float v) {
 	if (g_cpan_ok[s] && ((g_cpan[s] < v + EPSIL) && (g_cpan[s] > v - EPSIL))) return;
 	g_cpan[s] = v;
@@ -816,6 +842,8 @@ static void reset_sends(void) {
 		g_cpan[s] = 0;
 	}
 	g_dirty_pan = 0;
+	g_opan_ok = 0;
+	g_opan = 0;
 }
 
 /* ---- output EQ (STD model) ------------------------------------------------
@@ -1434,6 +1462,7 @@ static void build_token_table(void) {
 	tt_add(&n, SRC[og].dsc_q, 2, F_DSC);
 	tt_add(&n, SRC[og].dsc_src, 3, F_DSC);
 	tt_add(&n, SRC[og].dsc_solo, 4, F_DSC);
+	tt_add(&n, SRC[og].pan, 0, F_OPAN);
 	for (s = 0; s < NSRC_IN; s++) {
 		if (!send_tokens(s, g_out, &t)) continue;
 		tt_add(&n, t.on, s, F_SON);
@@ -1498,6 +1527,8 @@ static void read_output(void) {
 	if (!(g_drag == DRAG_FDR && g_drag_idx == IDX_OUT)
 			&& wGetTokenFloatTimed(SRC[og].fdr, &f, RESYNC_WAIT_US) == WSUCCESS) set_fdr(og, f);
 	if (wGetTokenIntTimed(SRC[og].dyn_on, &v, RESYNC_WAIT_US) == WSUCCESS) set_dyn_on(og, v ? 1 : 0);
+	if (!(g_drag == DRAG_KNOB && g_drag_idx == IDX_OUT)
+			&& wGetTokenFloatTimed(SRC[og].pan, &f, RESYNC_WAIT_US) == WSUCCESS) set_opan(f);
 	g_name_ok[og] = 0;
 	read_scribble(og);
 }
@@ -1759,7 +1790,8 @@ static void handle_event(const wTV *e) {
 	              break;
 	case F_SPRE:  set_spre(s, ev_int(e) ? 1 : 0); break;
 	case F_SMODE: v = ev_enum(e, MODE_STR, MODE_INT); if (v >= 0) set_spre(s, v); break;
-	case F_SPAN:  if (!(g_drag == DRAG_KNOB && g_drag_idx >= 0 && g_vis[g_drag_idx] == s))
+	case F_OPAN:  if (!(g_drag == DRAG_KNOB && g_drag_idx == IDX_OUT)) set_opan(ev_float(e)); break;
+	case F_SPAN:  if (!(g_drag == DRAG_KNOB && g_drag_idx >= 0 && g_drag_idx < IDX_OUT && g_vis[g_drag_idx] == s))
 	                  set_span(s, ev_float(e));
 	              break;
 	case F_CPAN:  set_cpan(s, ev_float(e)); break;
@@ -1848,7 +1880,7 @@ static void flush_drag(void) {
 	if (g_drag == DRAG_NONE || !g_drag_pend || !g_connected) return;
 	g_drag_pend = 0;
 	if (g_drag_idx == IDX_OUT) {
-		wSetTokenFloat(SRC[out_gid(g_out)].fdr, g_drag_last);
+		wSetTokenFloat(g_drag == DRAG_KNOB ? SRC[out_gid(g_out)].pan : SRC[out_gid(g_out)].fdr, g_drag_last);
 	} else if (g_drag_idx >= 0 && g_drag_idx < g_nvis && send_tokens(g_vis[g_drag_idx], g_out, &t)) {
 		wSetTokenFloat(g_drag == DRAG_KNOB ? t.pan : t.lvl, g_drag_last);
 	}
@@ -2018,6 +2050,11 @@ static void send_fader(int i, double db) {
 /* Immediately send and display a pan value (used for double-click = center). */
 static void send_pan(int i, float pan) {
 	SendTok t;
+	if (i == IDX_OUT) { /* pan of the output strip */
+		wSetTokenFloat(SRC[out_gid(g_out)].pan, pan);
+		set_opan(pan);
+		return;
+	}
 	if (!send_tokens(g_vis[i], g_out, &t) || !t.pan) return;
 	wSetTokenFloat(t.pan, pan);
 	set_span(g_vis[i], pan);
@@ -2043,12 +2080,15 @@ static void drag_fader(int y) {
 	apply_fader(g_drag_idx, (float) db);
 }
 
-/* Knob: one pixel up = one pan step. */
-static void drag_knob(int y) {
+/* Pan slider (a source strip or the output strip): the value follows the mouse horizontally, the whole
+ * track (PAN_TRK_W pixels) being the range -100 .. +100. The value is sent by the next tick (flush_drag). */
+static void drag_pan(int x) {
 	float p;
+	int out = g_drag_idx == IDX_OUT;
 
-	if (g_drag != DRAG_KNOB || pan_locked(g_vis[g_drag_idx])) return; /* the link took over the pan */
-	p = g_drag_p0 + (float) (g_drag_y0 - y);
+	if (g_drag != DRAG_KNOB) return;
+	if (!out && pan_locked(g_vis[g_drag_idx])) return; /* the link took over the pan */
+	p = g_drag_p0 + (float) ((x - g_drag_x0) * 200.0 / PAN_TRK_W);
 	if (p > 100.0f) p = 100.0f;
 	if (p < -100.0f) p = -100.0f;
 	p = (float) (int) (p + (p >= 0 ? 0.5f : -0.5f));
@@ -2056,7 +2096,8 @@ static void drag_knob(int y) {
 	if ((p > g_drag_last - EPSIL) && (p < g_drag_last + EPSIL)) return;
 	g_drag_last = p;
 	g_drag_pend = 1;
-	set_span(g_vis[g_drag_idx], p);
+	if (out) set_opan(p);
+	else     set_span(g_vis[g_drag_idx], p);
 }
 
 static void eq_click(int x, int y);
@@ -2084,6 +2125,7 @@ static int hit(int x, int y, int *zone) {
 			*zone = Z_FDR;
 		} else if (i == IDX_OUT) {
 			if (x >= bx && x < bx + W_BTN && y >= Y_OMUTE && y < Y_OMUTE + H_OMUTE)  *zone = Z_OMUTE;
+			else if (x >= sx + 8 && x < sx + STRIP_W - 8 && y >= Y_OPAN && y < Y_OPAN + H_OPAN) *zone = Z_KNOB;
 			else if (x >= bx && x < bx + 30 && y >= Y_OMETER + 2 && y < Y_OMETER + 16) *zone = Z_ODYN;
 		} else {
 			if (x >= bx && x < bx + W_BTN && y >= Y_ON && y < Y_ON + H_BTN)          *zone = Z_ON;
@@ -2118,11 +2160,11 @@ static void click(int x, int y) {
 	case Z_OMUTE: toggle_mute(); break;
 	case Z_ODYN:  toggle_dyn(); break;
 	case Z_KNOB: {
-		int s = g_vis[i];
+		int s = i == IDX_OUT ? 0 : g_vis[i];
 		g_drag = DRAG_KNOB;
 		g_drag_idx = i;
-		g_drag_y0 = y;
-		g_drag_p0 = g_span_ok[s] ? g_span[s] : 0.0f;
+		g_drag_x0 = x;
+		g_drag_p0 = i == IDX_OUT ? (g_opan_ok ? g_opan : 0.0f) : (g_span_ok[s] ? g_span[s] : 0.0f);
 		g_drag_last = 1e30f;
 		g_drag_pend = 0;
 		SetCapture(g_wnd);
@@ -2147,7 +2189,7 @@ static void click(int x, int y) {
 	}
 }
 
-/* Double-click: fader = 0 dB, knob = center. */
+/* Double-click: fader = 0 dB, pan slider = center. */
 static void dblclick(int x, int y) {
 	int zone, i;
 
@@ -2393,7 +2435,6 @@ static void draw_meter(HDC dc, int x) {
 	v = (g_dyn_on[og] == 1 ? 2 : 1);
 	BitBlt(dc, x, Y_OMETER + 2, GR_W, GR_H, g_spr, 0, H_METER + v * GR_H, SRCCOPY);
 	gr_dyn(dc, x, Y_OMETER + 2, g_dyn_gr, 18.0f, g_dyn_eng, g_dyn_on[og]);
-	BitBlt(dc, x, Y_OMETER + 80, GR_W, GR_H, g_spr, 0, H_METER + 3 * GR_H, SRCCOPY); /* no gate: empty row */
 
 	for (k = 0; k < 6; k++) {
 		int y = Y_OMETER + 18 + k * 10;
@@ -2453,29 +2494,38 @@ static void draw_fader(HDC dc, int sx, int ok, float db) {
 	txt(dc, RGB(255, 255, 255), sx + 10, Y_FDR_READ, STRIP_W - 20, H_FDR_READ, DT_CENTER | DT_VCENTER, buf);
 }
 
-/* Pan knob (needle from -135 to +135 degrees) and its value. */
-static void draw_knob(HDC dc, int sx, int ok, float pan, int locked) {
-	int cx = sx + STRIP_W / 2, cy = Y_PAN + KNOB_R + 1;
-	double a = (ok ? pan : 0.0) / 100.0 * 135.0 * 3.14159265358979 / 180.0;
+/* Pan slider: a dark rounded box holding a "bow tie" (two triangles meeting at the centre, one per side).
+ * The part of the bow tie between the centre and the thumb is filled in blue, the thumb is a white bar.
+ * y = top of the slider (PAN_SL_H high); sep: also draw the thin line above it (source strips).
+ * locked: the value follows the console only (pan link ON / REV), the slider is grayed out. */
+static void draw_pan(HDC dc, int sx, int y, int ok, float pan, int locked, int sep) {
+	int bx = sx + X_BTN, cx = sx + STRIP_W / 2, half = PAN_TRK_W / 2, cy = y + PAN_SL_H / 2;
+	int xb = cx + (int) ((ok ? pan : 0.0f) / 100.0f * half + ((ok && pan < 0.0f) ? -0.5f : 0.5f));
+	int dx = xb > cx ? xb - cx : cx - xb, hh = 7;   /* hh: half height of the bow tie at its ends */
+	POINT tri[3];
 	HGDIOBJ op, ob;
-	char buf[16];
 
-	fill_rect(dc, sx + 4, Y_PAN, STRIP_W - 8, H_PAN, C_BG);
-	op = SelectObject(dc, g_pen_knob);
-	ob = SelectObject(dc, locked ? g_br_knob_off : g_br_knob);
-	Ellipse(dc, cx - KNOB_R, cy - KNOB_R, cx + KNOB_R + 1, cy + KNOB_R + 1);
-	SelectObject(dc, locked ? g_pen_ind_off : g_pen_ind);
-	MoveToEx(dc, cx, cy, NULL);
-	LineTo(dc, cx + (int) (sin(a) * (KNOB_R - 4) + (sin(a) >= 0 ? 0.5 : -0.5)),
-			cy - (int) (cos(a) * (KNOB_R - 4) + 0.5));
+	fill_rect(dc, sx + 4, sep ? Y_PANSEP : y, STRIP_W - 8, y + PAN_SL_H - (sep ? Y_PANSEP : y) + 1, C_BG);
+	if (sep) fill_rect(dc, bx, Y_PANSEP, W_BTN, 1, RGB(140, 137, 130));
+	op = SelectObject(dc, g_pen_pan);
+	ob = SelectObject(dc, g_br_pan_box);
+	RoundRect(dc, bx, y, bx + W_BTN, y + PAN_SL_H, 6, 6);
+	SelectObject(dc, GetStockObject(NULL_PEN));
+	SelectObject(dc, g_br_pan_tri);
+	tri[0].x = cx - half;  tri[0].y = cy - hh;  tri[1].x = cx - half;  tri[1].y = cy + hh;  tri[2].x = cx;  tri[2].y = cy;
+	Polygon(dc, tri, 3);                        /* left side */
+	tri[0].x = cx + half;  tri[1].x = cx + half;
+	Polygon(dc, tri, 3);                        /* right side */
+	if (ok && dx > 0) {                         /* filled part: from the centre to the thumb */
+		SelectObject(dc, locked ? g_br_pan_val_off : g_br_pan_val);
+		tri[0].x = cx;  tri[0].y = cy;
+		tri[1].x = xb;  tri[1].y = cy - hh * dx / half;
+		tri[2].x = xb;  tri[2].y = cy + hh * dx / half;
+		Polygon(dc, tri, 3);
+	}
 	SelectObject(dc, op);
 	SelectObject(dc, ob);
-	if (!ok)               snprintf(buf, sizeof buf, "--");
-	else if (pan < -0.5f)  snprintf(buf, sizeof buf, "L%d", (int) (-pan + 0.5f));
-	else if (pan > 0.5f)   snprintf(buf, sizeof buf, "R%d", (int) (pan + 0.5f));
-	else                   snprintf(buf, sizeof buf, "C");
-	SelectObject(dc, g_small);
-	txt(dc, locked ? RGB(110, 110, 112) : RGB(20, 20, 20), sx + 4, Y_PAN + 2 * KNOB_R + 3, STRIP_W - 8, 14, DT_CENTER | DT_VCENTER, buf);
+	fill_rect(dc, xb - 2, y + 1, 4, PAN_SL_H - 2, !ok ? RGB(110, 110, 114) : locked ? RGB(200, 200, 205) : RGB(255, 255, 255)); /* thumb */
 }
 
 /* Source strip i, limited to the zones that intersect the dirty rectangle. */
@@ -2504,13 +2554,13 @@ static void draw_source(HDC dc, int i, const RECT *dirty) {
 		if (g_vpan[i] && zone_dirty(dirty, i, ZV_PMODE)) {
 			int m = g_splink[s];
 			button_ns(dc, bx, Y_PMODE, W_BTN, H_PMODE, m == 1 ? C_ON : m == 2 ? C_REV : m == 0 ? C_DARK : C_UNKNOWN,
-					RGB(255, 255, 255), m == 0 ? "OFF" : m == 1 ? "ON" : m == 2 ? "REV" : "--");
+					RGB(255, 255, 255), m == 0 ? "Lnk OFF" : m == 1 ? "Lnk ON" : m == 2 ? "Lnk REV" : "Lnk --");
 		}
 	}
 	if (g_vpan[i] && zone_dirty(dirty, i, ZV_PAN)) {
 		float kp;
 		int kok = knob_value(s, &kp);
-		draw_knob(dc, sx, kok, kp, pan_locked(s));
+		draw_pan(dc, sx, Y_PAN, kok, kp, pan_locked(s), 1);
 	}
 	if (zone_dirty(dirty, i, ZV_FDR)) draw_fader(dc, sx, g_slvl_ok[s], g_slvl[s]);
 	SelectObject(dc, oldfont);
@@ -2529,6 +2579,7 @@ static void draw_output(HDC dc, const RECT *dirty) {
 		draw_scribble(dc, sx, og, buf);
 	}
 	if (zone_dirty(dirty, IDX_OUT, ZV_METER)) draw_meter(dc, bx);
+	if (zone_dirty(dirty, IDX_OUT, ZV_OPAN)) draw_pan(dc, sx, Y_OPAN, g_opan_ok, g_opan, 0, 0);
 	if (zone_dirty(dirty, IDX_OUT, ZV_MUTE)) {
 		SelectObject(dc, g_smallbold);
 		button_ns(dc, bx, Y_OMUTE, W_BTN, H_OMUTE, g_mute[og] == 1 ? C_MUTED : g_mute[og] == 0 ? C_DARK : C_UNKNOWN,
@@ -3829,24 +3880,25 @@ static void b160_read(void) {
 }
 
 /* ---- drawing ---- */
+/* Disc with a 1 px edge. Uses the stock DC brush / pen (colors set on the DC): nothing to create or delete. */
 static void b160_disc(HDC dc, int cx, int cy, int r, COLORREF fill, COLORREF edge) {
-	HBRUSH b = CreateSolidBrush(fill);
-	HPEN pn = CreatePen(PS_SOLID, 1, edge);
-	HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, pn);
+	HGDIOBJ ob = SelectObject(dc, GetStockObject(DC_BRUSH)), op = SelectObject(dc, GetStockObject(DC_PEN));
+	SetDCBrushColor(dc, fill);
+	SetDCPenColor(dc, edge);
 	Ellipse(dc, cx - r, cy - r, cx + r + 1, cy + r + 1);
 	SelectObject(dc, ob);
 	SelectObject(dc, op);
-	DeleteObject(b);
-	DeleteObject(pn);
 }
 
+/* Line of width w; 1 px lines use the stock DC pen, wider ones need a pen of their own. */
 static void b160_line(HDC dc, int w, COLORREF c, int x0, int y0, int x1, int y1) {
-	HPEN pn = CreatePen(PS_SOLID, w, c);
+	HPEN pn = w <= 1 ? (HPEN) GetStockObject(DC_PEN) : CreatePen(PS_SOLID, w, c);
 	HGDIOBJ op = SelectObject(dc, pn);
+	if (w <= 1) SetDCPenColor(dc, c);
 	MoveToEx(dc, x0, y0, NULL);
 	LineTo(dc, x1, y1);
 	SelectObject(dc, op);
-	DeleteObject(pn);
+	if (w > 1) DeleteObject(pn);
 }
 
 /* One knob: serrated ring, brushed cap, pointer; ticks and labels around it at the given positions (0..1). */
@@ -4211,11 +4263,11 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	case WM_CREATE:
 		g_wnd = hwnd;
 		g_bg = CreateSolidBrush(C_BG);
-		g_br_knob = CreateSolidBrush(RGB(58, 58, 62));
-		g_pen_knob = CreatePen(PS_SOLID, 1, RGB(20, 20, 22));
-		g_pen_ind = CreatePen(PS_SOLID, 3, RGB(255, 255, 255));
-		g_br_knob_off = CreateSolidBrush(RGB(150, 150, 152)); /* knob driven by the console (pan link ON / REV) */
-		g_pen_ind_off = CreatePen(PS_SOLID, 3, RGB(205, 205, 207));
+		g_br_pan_box = CreateSolidBrush(RGB(30, 30, 34));
+		g_br_pan_tri = CreateSolidBrush(RGB(84, 84, 90));
+		g_br_pan_val = CreateSolidBrush(RGB(40, 140, 255));
+		g_br_pan_val_off = CreateSolidBrush(RGB(125, 132, 145)); /* slider driven by the console (pan link ON / REV) */
+		g_pen_pan = CreatePen(PS_SOLID, 1, RGB(12, 12, 14));
 		g_pen_curve = CreatePen(PS_SOLID, 2, RGB(255, 150, 20));
 		g_pen_curve_off = CreatePen(PS_SOLID, 2, RGB(120, 120, 124));
 		g_pen_hdl = CreatePen(PS_SOLID, 2, RGB(240, 240, 245));
@@ -4257,12 +4309,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		g_status = make("STATIC", "Not connected", 0, X_MARGIN, Y_STATUS, 680, H_STATUS, hwnd, ID_STATUS);
 		return 0;
 
-	case WM_ERASEBKGND: {
-		RECT er;
-		GetClientRect(hwnd, &er);
-		FillRect((HDC) wp, &er, g_bg);
-		return 1;
-	}
+	case WM_ERASEBKGND:
+		return 1; /* paint() fills the whole dirty area in the back buffer and copies it: no flicker, no double fill */
 
 	case WM_CTLCOLORSTATIC:
 		SetBkColor((HDC) wp, C_BG);
@@ -4287,7 +4335,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	case WM_MOUSEMOVE:
 		if (g_drag != DRAG_NONE && (wp & MK_LBUTTON)) {
 			if (g_drag == DRAG_FDR)       drag_fader((short) HIWORD(lp));
-			else if (g_drag == DRAG_KNOB) drag_knob((short) HIWORD(lp));
+			else if (g_drag == DRAG_KNOB) drag_pan((short) LOWORD(lp));
 			else if (g_drag == DRAG_EQH || g_drag == DRAG_EQS) eq_drag((short) LOWORD(lp), (short) HIWORD(lp));
 			else                          dy_drag((short) LOWORD(lp), (short) HIWORD(lp));
 		}
@@ -4366,11 +4414,11 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		DeleteObject(g_smallbold);
 		DeleteObject(g_tiny);
 		DeleteObject(g_bg);
-		DeleteObject(g_br_knob);
-		DeleteObject(g_pen_knob);
-		DeleteObject(g_pen_ind);
-		DeleteObject(g_br_knob_off);
-		DeleteObject(g_pen_ind_off);
+		DeleteObject(g_br_pan_box);
+		DeleteObject(g_br_pan_tri);
+		DeleteObject(g_br_pan_val);
+		DeleteObject(g_br_pan_val_off);
+		DeleteObject(g_pen_pan);
 		DeleteObject(g_pen_curve);
 		DeleteObject(g_pen_curve_off);
 		DeleteObject(g_pen_hdl);
@@ -4404,7 +4452,7 @@ static const char USAGE[] =
 		"  -o  output at launch (default: bus1):\n"
 		"        bus1..bus16  mtx1..mtx8  main1..main4\n"
 		"  -l  0/1: output user choice unlocked/locked\n"
-		"  -v  view at launch: mixer (default), eq (EQ of the output) or dyn (DYN of the output)";
+		"  -v  view at launch: mixer (default), eq (EQ of the output) or dyn (dynamics of the output)";
 
 /* Lower case, without blanks: "CH 1-12" and "ch1-12" compare equal. */
 static void norm_name(const char *in, char *out, size_t n) {
@@ -4479,13 +4527,13 @@ static int parse_args(void) {
 			}
 			g_bank = b;
 		} else if (opt == 'l') {
-			int k = (*v - '0');
-			if (k != 0 && k != 1) {
-				snprintf(msg, sizeof msg, "Invalid lock: %d\n\n%s", k, USAGE);
+			int lk = (*v - '0');
+			if (lk != 0 && lk != 1) {
+				snprintf(msg, sizeof msg, "Invalid lock: %d\n\n%s", lk, USAGE);
 				MessageBoxA(NULL, msg, "wsends", MB_OK | MB_ICONERROR);
 				return 0;
 			}
-			g_lock = k;
+			g_lock = lk;
 		} else if (opt == 'v') {
 			char a[16];
 			norm_name(v, a, sizeof a);
