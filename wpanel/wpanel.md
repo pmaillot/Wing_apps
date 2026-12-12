@@ -1,4 +1,4 @@
-# wpanel v 0.1.6 - (c) 2026 - Patrick-Gilles Maillot
+# wpanel v 0.1.8 - (c) 2026 - Patrick-Gilles Maillot
 
 A WING panel interface you can use as a remote surface or control tool for your mixing needs; It provides the standard WING strips in a computer window,  interfacing with a real console over the network (automatically finding the console), and providing pre/post fader meter/dyn/gate feedback as well as Select/Solo/Mute/Fader controls in both directions.
 WING banks can be selected, adjusting the application window size to minimize screen space use. DCA and FX controls are not part of the app at this time.
@@ -30,6 +30,7 @@ Usage: wpanel [-i <ip address>] [-p <panel>] [-h]
 - **SELECT**: selects that source on the console. The source currently selected on the console is highlighted and named in the top bar, even if it is in another bank.
 - **SOLO** / **MUTE**: click to toggle (MUTE turns red when muted).
 - **Fader**: drag the handle, or click the track to jump there; double-click for 0 dB.
+- **Pan**: double-click the horizontal pan strip to reset to center.
 - **Name**: double-click the scribble strip to rename (Enter or click away to apply, Esc to cancel; 16 characters max).
 
 Everything is two-way: changes made on the WING appear in the app, and changes made in the app are sent to the WING.
